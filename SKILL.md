@@ -1,0 +1,171 @@
+---
+name: reproducer
+description: Drive fast, local ML reproductions with the `rx` CLI — a git-native experiment tree where every node is a branch, runs execute on this machine, and metrics are captured as TensorBoard event files. Use whenever the user wants to reproduce a paper/result locally, run a structured sweep of experiments, or iterate toward a goal under a compute budget without cloud infrastructure.
+---
+
+# Reproducer (`rx`)
+
+`rx` drives local ML research the way OpenResearch drives cloud research, minus
+the cloud. Experiments are **git branches**, runs execute as **local
+subprocesses**, and metrics are written as **TensorBoard event files** you can
+chart with `tensorboard --logdir .rx/runs`. All state lives in `.rx/` at the
+repo root (git-ignored). Run `rx <command> -h` for exact flags.
+
+## Cardinal rules — these keep results comparable
+
+1. **Never edit the baseline.** The baseline branch is the control every variant
+   is measured against. To try an idea, branch a **child** and edit the child.
+   Editing the baseline moves the goalposts and invalidates every comparison.
+   (Sole exception: *seeding* an empty baseline with starting code before any
+   run exists.)
+2. **The run command and the env-build mechanism are a fixed contract —
+   identical on every node.** Set the run command once with `rx init --cmd` /
+   `rx cmd --set`, then leave it alone. Do **not** give nodes different commands,
+   and do **not** vary behavior through ad-hoc env vars (`LR=0.5 python …`). The
+   only thing that may differ between nodes is the **committed code/config** on
+   the branch. Dependencies count as committed config: `pyproject.toml` /
+   `uv.lock` may legitimately differ between nodes, because every node builds its
+   env the **same deterministic way** (`uv sync --frozen` from its own lock) — see
+   "Environments" below.
+3. **Vary code, not knobs-in-the-command.** Put hyperparameters in committed
+   config/code files and branch a child per variant — never sweep them by
+   editing the run command. Every node runs the *same* command over *different
+   code*, so their metrics and `EVAL.md`s stay comparable.
+4. **Grow the tree downward, not sideways.** Fan a small set of co-equal options
+   *within* a round, then **descend onto that round's winner** for the next
+   round. A baseline with a long row of direct children and no grandchildren is
+   the failure mode.
+
+## The reproduction workflow
+
+### 0. Seed the baseline from real code — don't reimplement
+For a paper or known method, **start from the authors' (or a strong community)
+repo**, not code typed from memory — it is faster, more faithful, and a far
+better control. `git clone` it, make it the initial commit on the baseline
+branch, then set the run command. Only seed by hand if a genuine search turns up
+no usable implementation.
+
+### 1. Initialize
+```sh
+cd <the-repo>            # a git repo whose baseline branch holds the seed code
+rx init --uv --cmd "python train.py"   # --uv: build each run's env from its committed lockfile
+rx run                                 # run the baseline first → a control EVAL.md + metrics
+```
+
+### Environments — per-node, never a stale shared `.venv`
+With `--uv`, each run is built and executed in its **own isolated git worktree**,
+and the env is materialized there with `uv sync --frozen` from **that node's
+committed `pyproject.toml` + `uv.lock`** — then that venv is activated for the run
+command. Consequences:
+
+- A node that changes dependencies gets the matching env automatically; a stale
+  `.venv` from another node **cannot** leak in (the worktree has no `.venv` until
+  `uv sync` builds one, and it's torn down after the run).
+- Your own working tree and interactive `.venv` are never touched — runs happen
+  in `.rx/worktrees/<id>`, not your checkout.
+- Re-syncs are cheap: uv hardlinks from its global cache, so per-run venvs cost
+  little beyond the first install.
+- **Commit `uv.lock` on every branch.** `--frozen` installs the lock exactly; if a
+  branch has no lock, `rx` warns that the env is unpinned and resolves freshly.
+- Provenance is recorded: each run stores `requirements.lock.txt` (`uv pip
+  freeze`) as an artifact, plus the python version and `uv.lock` hash in its
+  metadata.
+
+Without `--uv`, runs use the ambient interpreter (`PATH`), and keeping envs
+correct is on you — prefer `--uv` for any project with real dependencies.
+
+### 2. Carve out a minimal reproduction (on a child, never the baseline)
+A faithful full repro is the control; a *minimal* one is what you iterate on.
+Branch a child and **shrink to the smallest config that still shows the paper's
+claim** — fewer steps, smaller model/data, shorter schedule — by editing config
+on the child. Keep the full baseline untouched as the reference. Pick the
+smallest setup whose headline metric still moves in the claimed direction; note
+what you cut in the child's `--desc`.
+
+### 3. Form one round of hypotheses
+The co-equal options of a **single** decision (which LR? which schedule?), each a
+concrete, committed change. Don't mix decisions from different rounds into one
+batch — that produces a flat fan.
+
+### 4. Create the round as a bush, edit each child's code
+All of this round's options are **siblings under one parent**: the baseline for
+the *first* round, the **previous round's winner** for every round after.
+```sh
+rx new "LR 0.5" --parent <winner> --desc "Set lr=0.5 in config.json; nothing else."
+rx new "LR 0.9" --parent <winner> --desc "Set lr=0.9 in config.json; nothing else."
+
+git checkout exp/lr-0-5      # realize the hypothesis: edit ONLY the files it touches
+#   …edit config…
+git commit -am "lr=0.5"      # commit on the branch — rx runs the committed tree
+```
+Leave the run command alone (rule 2). `rx run` refuses a branch with no diff over
+its parent (the "forgot to commit" guard); pass `--force` to run it deliberately.
+
+### 5. Make runs emit evidence
+While editing a node, have the code write inspectable evidence — not just a log:
+- **scalars** via `rx_tb.SummaryWriter(os.environ["RX_TB_DIR"])` (`add_scalar(tag,
+  value, step)`), or any tool that writes TB event files (torch/TF
+  `SummaryWriter`) pointed at `$RX_TB_DIR`;
+- **artifacts** (an `EVAL.md`, per-sample breakdowns, rollouts, CSVs) written to
+  `$RX_ARTIFACTS_DIR`. They're archived per-run and read back with `rx eval` /
+  `rx artifact`. `rx` puts `rx_tb` on `PYTHONPATH`, so `import rx_tb` just works.
+
+### 6. Launch and drive a per-completion loop
+```sh
+rx run lr-0-5 --detach        # background; repeat per ready child up to your budget
+rx run lr-0-9 --detach
+# then loop until drained:
+loop:
+  rx wait                     # returns on the FIRST completion (or "drained")
+  rx runs                     # SOURCE OF TRUTH: re-read all run states, act on each newly-terminal run
+  # decide: refill a freed slot, promote a winner, or stop
+```
+`rx wait` is a sleep-until-change signal, not the source of truth: a run that
+finishes between calls is already terminal next time and won't be reprinted —
+reconcile against `rx runs` every wake. `drained: no runs in flight` is the exit.
+(Omit `--detach` to run one node synchronously in the foreground instead.)
+
+### 7. Analyze each finish, then promote / refill / stop
+Read results before deciding — don't infer from status:
+```sh
+rx eval <run|branch>          # the EVAL.md
+rx metrics <run|branch>       # TB scalar summaries (last/min/max/n)
+rx status <branch>            # branch, parent, latest commit + a `git diff parent...commit` recipe
+rx query "select branch, last from metrics where tag='loss' order by last"
+tensorboard --logdir .rx/runs # chart every run together
+```
+- **Refill** — mediocre/inconclusive: launch the next queued child.
+- **Promote** — clear win: this node becomes the **parent for the next round**,
+  so the gain carries forward (this is what grows the tree deeper).
+- **Stop** — goal met, or ~3 consecutive regressions.
+
+## Command reference
+| Command | What it does |
+|---|---|
+| `rx init [--cmd "<c>"] [--uv] [--baseline <b>]` | Create `.rx/`, record the fixed run command; `--uv` builds each run's env from its committed lockfile. Git-ignores `.rx/`, `artifacts/`, `.venv/`. |
+| `rx cmd [--set "<c>"]` | View or set the run command. |
+| `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"]` | Create child branch `exp/<slug>` off a parent. |
+| `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, TB metrics. |
+| `rx wait [<branch>] [--timeout <s>]` | Block on one branch's run, or (no arg) the next completion in the project. |
+| `rx tree` / `rx runs` | Print the experiment tree / the run table. |
+| `rx status <ref>` | Branch, parent, latest run + commit, and a local `git diff` recipe. |
+| `rx logs <ref> [--head] [--bytes N]` | Read a run's terminal log. |
+| `rx eval <ref>` / `rx artifact <ref> [key]` | Read `EVAL.md` / list-or-read artifacts. |
+| `rx metrics <ref>` | TensorBoard scalar summaries for a run. |
+| `rx desc <slug> [--set <t> \| --stdin]` | View/set an experiment's notes. |
+| `rx query "<sql>"` | Read-only SQL over `experiments`, `runs`, `metrics`. |
+
+A `<ref>` is a run_id, a slug, or a branch. Slugs come from `rx tree`; run_ids
+from `rx runs`.
+
+## Notes
+- **`rx` runs the working tree**, not a remote tip — but commit before running so
+  the run's `commit` field and the `git diff parent...commit` recipe are
+  meaningful. A dirty tree is recorded as `dirty: true`.
+- `.rx/`, `artifacts/` and `.venv/` are git-ignored, so experiment-branch diffs
+  show **only the real code change** — the diff is the hypothesis.
+- With `--uv`, dependency changes are first-class hypotheses: edit
+  `pyproject.toml`, run `uv lock`, and commit `pyproject.toml` + `uv.lock` on the
+  child's branch — the run rebuilds the env from that lock.
+- `artifacts/` is wiped at the start of each run (per-run scratch); the run's copy
+  is preserved under `.rx/runs/<id>/artifacts/`.

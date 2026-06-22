@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""rx -- a local, git-native experiment runner for fast reproductions.
+
+A from-scratch, local-first take on the OpenResearch (`orx`) workflow:
+
+  * every experiment is a git branch (`exp/<slug>`) off a parent -- the diff
+    IS the hypothesis;
+  * one fixed run command, identical on every node -- only committed
+    code/config varies between siblings, so results stay comparable;
+  * runs execute locally; logs, artifacts and TensorBoard-format metrics are
+    captured under `.rx/runs/<id>/`;
+  * the tree grows downward: fan a round of co-equal options, then descend
+    onto the winner.
+
+See SKILL.md for the methodology. Metadata lives in `.rx/` at the repo root
+(git-ignored). `tensorboard --logdir .rx/runs` charts every run.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rx_tb  # noqa: E402
+
+TERMINAL = {"done", "failed", "cancelled"}
+
+
+# --- small helpers ---------------------------------------------------------
+
+def die(msg, code=1):
+    print("rx: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def git(*args, root=None, check=True, capture=True):
+    cmd = ["git"]
+    if root:
+        cmd += ["-C", root]
+    cmd += list(args)
+    r = subprocess.run(cmd, capture_output=capture, text=True)
+    if check and r.returncode != 0:
+        die("git %s failed: %s" % (" ".join(args), (r.stderr or "").strip()))
+    return r
+
+
+def repo_root():
+    r = git("rev-parse", "--show-toplevel", check=False)
+    if r.returncode != 0:
+        die("not inside a git repository (run `git init` first)")
+    return r.stdout.strip()
+
+
+def rx_dir(root):
+    return os.path.join(root, ".rx")
+
+
+def load_json(path, default=None):
+    if not os.path.exists(path):
+        return default
+    with open(path) as f:
+        return json.load(f)
+
+
+def save_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
+
+
+def config_path(root):
+    return os.path.join(rx_dir(root), "config.json")
+
+
+def load_config(root):
+    cfg = load_json(config_path(root))
+    if cfg is None:
+        die("not initialized -- run `rx init` at the repo root first")
+    return cfg
+
+
+def slugify(title):
+    s = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    return s or "exp"
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def exp_meta_path(root, slug):
+    return os.path.join(rx_dir(root), "experiments", slug + ".json")
+
+
+def load_experiments(root):
+    d = os.path.join(rx_dir(root), "experiments")
+    out = {}
+    if os.path.isdir(d):
+        for name in os.listdir(d):
+            if name.endswith(".json"):
+                m = load_json(os.path.join(d, name))
+                if m:
+                    out[m["slug"]] = m
+    return out
+
+
+def load_runs(root):
+    d = os.path.join(rx_dir(root), "runs")
+    out = []
+    if os.path.isdir(d):
+        for rid in os.listdir(d):
+            m = load_json(os.path.join(d, rid, "meta.json"))
+            if m:
+                out.append(m)
+    out.sort(key=lambda m: m.get("started") or m.get("created") or "")
+    return out
+
+
+def runs_for_branch(root, branch):
+    return [m for m in load_runs(root) if m.get("branch") == branch]
+
+
+def current_branch(root):
+    return git("rev-parse", "--abbrev-ref", "HEAD", root=root).stdout.strip()
+
+
+def resolve_branch(root, ref):
+    """Accept a slug, an exp/<slug> branch, or a raw branch name."""
+    exps = load_experiments(root)
+    if ref in exps:
+        return exps[ref]["branch"]
+    if ref.startswith("exp/") and ref[4:] in exps:
+        return ref
+    return ref  # raw branch / ref
+
+
+def fmt_table(rows, headers):
+    cols = list(zip(*([headers] + rows))) if rows else [[h] for h in headers]
+    widths = [max(len(str(c)) for c in col) for col in cols]
+    line = lambda r: "  ".join(str(c).ljust(w) for c, w in zip(r, widths))
+    print(line(headers))
+    print(line(["-" * w for w in widths]))
+    for r in rows:
+        print(line(r))
+
+
+# --- commands --------------------------------------------------------------
+
+def cmd_init(args):
+    root = repo_root()
+    rxd = rx_dir(root)
+    if os.path.exists(config_path(root)) and not args.force:
+        die(".rx already initialized (use --force to overwrite config)")
+    baseline = args.baseline or current_branch(root)
+    cfg = {
+        "baseline_branch": baseline,
+        "run_command": args.cmd,
+        "artifacts_dir": "artifacts",
+        "env_manager": "uv" if args.uv else None,
+        "created": now(),
+    }
+    save_json(config_path(root), cfg)
+    os.makedirs(os.path.join(rxd, "experiments"), exist_ok=True)
+    os.makedirs(os.path.join(rxd, "runs"), exist_ok=True)
+    # Keep rx metadata, per-run artifacts and venvs OUT of experiment diffs.
+    gi = os.path.join(root, ".gitignore")
+    existing = ""
+    if os.path.exists(gi):
+        with open(gi) as f:
+            existing = f.read()
+    add = [p for p in (".rx/", "artifacts/", ".venv/") if p not in existing.split()]
+    if add:
+        with open(gi, "a") as f:
+            if existing and not existing.endswith("\n"):
+                f.write("\n")
+            f.write("\n".join(add) + "\n")
+    print("Initialized rx in %s" % rxd)
+    print("  baseline branch : %s" % baseline)
+    print("  run command     : %s" % (args.cmd or "(unset -- run `rx cmd --set \"<command>\"`)"))
+    print("  env manager     : %s" % (cfg["env_manager"] or "(none -- runs use the ambient interpreter)"))
+    print("  gitignored      : .rx/  artifacts/  .venv/")
+    if args.uv:
+        print("  NOTE: commit pyproject.toml AND uv.lock on every branch so each run's env is reproducible.")
+
+
+def cmd_cmd(args):
+    root = repo_root()
+    cfg = load_config(root)
+    if args.set is not None:
+        cfg["run_command"] = args.set
+        save_json(config_path(root), cfg)
+        print("run command set: %s" % args.set)
+    else:
+        print(cfg.get("run_command") or "(unset)")
+
+
+def cmd_new(args):
+    root = repo_root()
+    cfg = load_config(root)
+    parent_ref = args.parent or cfg["baseline_branch"]
+    parent_branch = resolve_branch(root, parent_ref)
+    if git("rev-parse", "--verify", "--quiet", parent_branch, root=root, check=False).returncode != 0:
+        die("parent branch '%s' does not exist" % parent_branch)
+
+    slug = slugify(args.title)
+    exps = load_experiments(root)
+    base_slug, i = slug, 2
+    while slug in exps:
+        slug = "%s-%d" % (base_slug, i)
+        i += 1
+    branch = "exp/" + slug
+
+    git("branch", branch, parent_branch, root=root)
+    parent_slug = None
+    for s, m in exps.items():
+        if m["branch"] == parent_branch:
+            parent_slug = s
+    meta = {
+        "slug": slug,
+        "title": args.title,
+        "branch": branch,
+        "parent_branch": parent_branch,
+        "parent_slug": parent_slug,
+        "description": args.desc or "",
+        "created": now(),
+    }
+    save_json(exp_meta_path(root, slug), meta)
+    print("Created experiment '%s'" % args.title)
+    print("  branch : %s  (off %s)" % (branch, parent_branch))
+    print("  edit   : git checkout %s   # make ONLY this idea's code change, then commit" % branch)
+    print("  run    : rx run %s" % slug)
+
+
+def _branch_has_changes(root, branch, parent_branch):
+    r = git("diff", "--quiet", "%s...%s" % (parent_branch, branch), root=root, check=False)
+    return r.returncode != 0
+
+
+def cmd_run(args):
+    root = repo_root()
+    cfg = load_config(root)
+    cmd = cfg.get("run_command")
+    if not cmd:
+        die("no run command set -- `rx cmd --set \"<command>\"`")
+    branch = resolve_branch(root, args.branch) if args.branch else current_branch(root)
+    exps = load_experiments(root)
+    exp = next((m for m in exps.values() if m["branch"] == branch), None)
+
+    if exp and exp.get("parent_branch") and not args.force:
+        if not _branch_has_changes(root, branch, exp["parent_branch"]):
+            die("'%s' has no changes over its parent (%s).\n"
+                "    Did you forget to commit/checkout? Edit the branch, or pass --force "
+                "to run it unchanged." % (branch, exp["parent_branch"]))
+
+    # Run the committed branch tip in an ISOLATED git worktree, so concurrent
+    # runs never collide on a shared checkout and the user's HEAD is untouched.
+    commit = git("rev-parse", branch, root=root).stdout.strip()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    run_id = "%s-%s" % (branch.replace("exp/", ""), stamp)
+    runs_root = os.path.join(rx_dir(root), "runs")
+    n = 2
+    while os.path.exists(os.path.join(runs_root, run_id)):
+        run_id = "%s-%s-%d" % (branch.replace("exp/", ""), stamp, n)
+        n += 1
+    run_dir = os.path.join(runs_root, run_id)
+    os.makedirs(os.path.join(run_dir, "tb"), exist_ok=True)
+    workdir = os.path.join(rx_dir(root), "worktrees", run_id)
+    artifacts_dir = os.path.join(workdir, cfg.get("artifacts_dir", "artifacts"))
+    meta = {
+        "run_id": run_id, "branch": branch, "slug": exp["slug"] if exp else None,
+        "commit": commit, "command": cmd, "workdir": workdir, "artifacts_dir": artifacts_dir,
+        "status": "pending", "created": now(), "started": None, "ended": None,
+        "exit_code": None, "metrics": {},
+    }
+    save_json(os.path.join(run_dir, "meta.json"), meta)
+    git("worktree", "add", "--quiet", "--detach", workdir, commit, root=root)
+
+    if args.detach:
+        self = os.path.abspath(__file__)
+        log = open(os.path.join(run_dir, "log.txt"), "ab")
+        p = subprocess.Popen([sys.executable, self, "_worker", run_id, "--detached"],
+                             cwd=root, stdout=log, stderr=log, start_new_session=True)
+        with open(os.path.join(run_dir, "pid"), "w") as f:
+            f.write(str(p.pid))
+        print("launched %s (pid %d, detached)" % (run_id, p.pid))
+        print("  follow: rx logs %s   wait: rx wait" % run_id)
+        return
+    _run_worker(root, run_id, detached=False)
+
+
+def _prepare_uv(workdir, artifacts_src, meta, env, log, echo):
+    """Build this node's env from its COMMITTED pyproject.toml + uv.lock, in the
+    isolated worktree, then activate that venv for the run. Each run thus gets an
+    env that matches its own committed deps -- a stale shared .venv can't leak in.
+    Returns 0 on success, non-zero to abort the run."""
+    if shutil.which("uv") is None:
+        log.write("rx: env_manager=uv but `uv` is not on PATH.\n"); log.flush()
+        return 127
+    if not os.path.exists(os.path.join(workdir, "pyproject.toml")):
+        log.write("rx: env_manager=uv but this branch has no pyproject.toml.\n"); log.flush()
+        return 2
+    has_lock = os.path.exists(os.path.join(workdir, "uv.lock"))
+    # --frozen: install EXACTLY the committed lock (never re-resolve) for determinism.
+    sync = ["uv", "sync", "--frozen"] if has_lock else ["uv", "sync"]
+    banner = "== rx: %s (in worktree) ==\n" % " ".join(sync)
+    log.write(banner); log.flush()
+    if echo:
+        sys.stdout.write(banner); sys.stdout.flush()
+    if not has_lock:
+        warn = "rx: WARNING no uv.lock committed on this branch -- env is not pinned/reproducible.\n"
+        log.write(warn)
+        if echo:
+            sys.stdout.write(warn)
+    rc = subprocess.run(sync, cwd=workdir, env=env, stdout=log, stderr=subprocess.STDOUT,
+                        text=True).returncode
+    if rc != 0:
+        return rc
+    venv = os.path.join(workdir, ".venv")
+    env["VIRTUAL_ENV"] = venv
+    env["PATH"] = os.path.join(venv, "bin") + os.pathsep + env.get("PATH", "")
+    # Record exactly what the run got, as provenance.
+    py = subprocess.run([os.path.join(venv, "bin", "python"), "-c",
+                         "import sys;print(sys.version.split()[0])"],
+                        capture_output=True, text=True).stdout.strip()
+    freeze = subprocess.run(["uv", "pip", "freeze"], cwd=workdir, env=env,
+                            capture_output=True, text=True).stdout
+    with open(os.path.join(artifacts_src, "requirements.lock.txt"), "w") as f:
+        f.write(freeze)
+    lock_sha = None
+    if has_lock:
+        with open(os.path.join(workdir, "uv.lock"), "rb") as f:
+            lock_sha = hashlib.sha256(f.read()).hexdigest()[:12]
+    meta["env"] = {"manager": "uv", "python": py, "locked": has_lock, "lock_sha": lock_sha}
+    return 0
+
+
+def _run_worker(root, run_id, detached):
+    run_dir = os.path.join(rx_dir(root), "runs", run_id)
+    meta = load_json(os.path.join(run_dir, "meta.json"))
+    cfg = load_config(root)
+    workdir = meta["workdir"]
+    artifacts_src = meta["artifacts_dir"]
+    tb_dir = os.path.join(run_dir, "tb")
+    os.makedirs(artifacts_src, exist_ok=True)
+
+    env = dict(os.environ)
+    # Drop any ambient venv the user's shell had active, so it can't shadow the
+    # per-node env we're about to build.
+    for k in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTHONHOME", "CONDA_PREFIX"):
+        env.pop(k, None)
+    env.update({
+        "RX_RUN_ID": run_id,
+        "RX_RUN_DIR": run_dir,
+        "RX_ARTIFACTS_DIR": artifacts_src,
+        "RX_TB_DIR": tb_dir,
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": os.path.dirname(os.path.abspath(__file__)) + os.pathsep + env.get("PYTHONPATH", ""),
+    })
+
+    meta["status"] = "running"
+    meta["started"] = now()
+    save_json(os.path.join(run_dir, "meta.json"), meta)
+
+    log_path = os.path.join(run_dir, "log.txt")
+    print("== run %s on %s @ %s ==" % (run_id, meta["branch"], meta["commit"][:8]))
+    try:
+        code = None
+        with open(log_path, "a") as log:
+            if cfg.get("env_manager") == "uv":
+                rc = _prepare_uv(workdir, artifacts_src, meta, env, log, echo=not detached)
+                if rc != 0:
+                    log.write("rx: environment setup failed (exit %d); run command not executed.\n" % rc)
+                    log.flush()
+                    code = rc
+            if code is None:
+                proc = subprocess.Popen(["bash", "-lc", meta["command"]], cwd=workdir, env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                for line in proc.stdout:
+                    log.write(line)
+                    log.flush()
+                    if not detached:
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                code = proc.wait()
+
+        # Collect artifacts + metrics from the isolated worktree.
+        dest = os.path.join(run_dir, "artifacts")
+        if os.path.isdir(artifacts_src):
+            if os.path.isdir(dest):
+                shutil.rmtree(dest)
+            shutil.copytree(artifacts_src, dest)
+        meta["metrics"] = rx_tb.summarize(tb_dir)
+        meta["status"] = "done" if code == 0 else "failed"
+        meta["exit_code"] = code
+    finally:
+        # Always tear the worktree down, even on failure.
+        git("worktree", "remove", "--force", workdir, root=root, check=False)
+        if meta["status"] == "running":  # worker crashed before completing
+            meta["status"] = "failed"
+        meta["ended"] = meta.get("ended") or now()
+        save_json(os.path.join(run_dir, "meta.json"), meta)
+        pidf = os.path.join(run_dir, "pid")
+        if os.path.exists(pidf):
+            os.remove(pidf)
+    if not detached:
+        print("== %s: %s (exit %d) ==" % (run_id, meta["status"], code))
+        if meta["metrics"]:
+            for tag, s in meta["metrics"].items():
+                print("   %-24s last=%.6g  min=%.6g  max=%.6g  (n=%d)" %
+                      (tag, s["last"], s["min"], s["max"], s["n"]))
+
+
+def _reconcile(root):
+    """Mark detached runs whose process died without finishing as failed."""
+    for m in load_runs(root):
+        if m["status"] == "running":
+            pidf = os.path.join(rx_dir(root), "runs", m["run_id"], "pid")
+            pid = None
+            if os.path.exists(pidf):
+                try:
+                    pid = int(open(pidf).read().strip())
+                except ValueError:
+                    pid = None
+            alive = False
+            if pid is not None:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except OSError:
+                    alive = False
+            if not alive and pid is not None:
+                m["status"] = "failed"
+                m["ended"] = now()
+                save_json(os.path.join(rx_dir(root), "runs", m["run_id"], "meta.json"), m)
+
+
+def cmd_wait(args):
+    root = repo_root()
+    interval = args.interval
+    deadline = time.time() + args.timeout
+    if args.branch:
+        branch = resolve_branch(root, args.branch)
+        while time.time() < deadline:
+            _reconcile(root)
+            rs = runs_for_branch(root, branch)
+            if rs and rs[-1]["status"] in TERMINAL:
+                m = rs[-1]
+                print("%s %s" % (m["run_id"], m["status"]))
+                return
+            time.sleep(interval)
+        die("timeout waiting on %s" % branch, code=2)
+
+    # project mode: return on the first NEW completion
+    before = {m["run_id"]: m["status"] for m in load_runs(root)}
+    in_flight = [rid for rid, s in before.items() if s not in TERMINAL]
+    if not in_flight:
+        print("drained: no runs in flight")
+        return
+    while time.time() < deadline:
+        _reconcile(root)
+        for m in load_runs(root):
+            if m["status"] in TERMINAL and before.get(m["run_id"]) not in TERMINAL:
+                print("%s %s -> %s" % (m["run_id"], before.get(m["run_id"], "new"), m["status"]))
+                return
+        time.sleep(interval)
+    die("timeout: no completion within %ds" % args.timeout, code=2)
+
+
+def cmd_tree(args):
+    root = repo_root()
+    cfg = load_config(root)
+    _reconcile(root)
+    exps = load_experiments(root)
+    children = {}
+    for s, m in exps.items():
+        children.setdefault(m.get("parent_slug"), []).append(s)
+    for k in children:
+        children[k].sort(key=lambda s: exps[s]["created"])
+
+    def latest(branch):
+        rs = runs_for_branch(root, branch)
+        return rs[-1] if rs else None
+
+    def render(slug, prefix, last):
+        m = exps[slug]
+        run = latest(m["branch"])
+        tag = ""
+        if run:
+            metric = ""
+            if run.get("metrics"):
+                k = sorted(run["metrics"])[0]
+                metric = "  %s=%.4g" % (k, run["metrics"][k]["last"])
+            tag = "  [%s%s]" % (run["status"], metric)
+        elbow = "└─ " if last else "├─ "
+        print("%s%s%s%s" % (prefix, elbow, m["title"], tag))
+        kids = children.get(slug, [])
+        ext = "   " if last else "│  "
+        for i, c in enumerate(kids):
+            render(c, prefix + ext, i == len(kids) - 1)
+
+    print("%s  (baseline: %s)" % (os.path.basename(root), cfg["baseline_branch"]))
+    roots = children.get(None, [])
+    for i, s in enumerate(roots):
+        render(s, "", i == len(roots) - 1)
+    if not exps:
+        print("(no experiments yet -- `rx new \"<title>\"`)")
+
+
+def cmd_runs(args):
+    root = repo_root()
+    _reconcile(root)
+    rows = []
+    for m in load_runs(root):
+        metric = ""
+        if m.get("metrics"):
+            k = sorted(m["metrics"])[0]
+            metric = "%s=%.4g" % (k, m["metrics"][k]["last"])
+        rows.append([m["run_id"], m["branch"], m["status"],
+                     (m.get("started") or "")[:19], str(m.get("exit_code")), metric])
+    fmt_table(rows, ["run_id", "branch", "status", "started", "exit", "metric"])
+
+
+def _latest_run(root, ref):
+    """Resolve a run_id or a branch/slug to a run meta."""
+    d = os.path.join(rx_dir(root), "runs", ref, "meta.json")
+    if os.path.exists(d):
+        return load_json(d)
+    branch = resolve_branch(root, ref)
+    rs = runs_for_branch(root, branch)
+    return rs[-1] if rs else None
+
+
+def cmd_status(args):
+    root = repo_root()
+    exps = load_experiments(root)
+    branch = resolve_branch(root, args.ref)
+    exp = next((m for m in exps.values() if m["branch"] == branch), None)
+    run = _latest_run(root, args.ref)
+    print("branch        : %s" % branch)
+    if exp:
+        print("parent        : %s" % exp.get("parent_branch"))
+        if exp.get("description"):
+            print("description   : %s" % exp["description"])
+    if run:
+        print("latest run    : %s  [%s]" % (run["run_id"], run["status"]))
+        print("commit        : %s" % run["commit"])
+        if exp and exp.get("parent_branch"):
+            print("diff vs parent: git diff %s...%s" % (exp["parent_branch"], run["commit"]))
+    else:
+        print("latest run    : (none)")
+
+
+def cmd_logs(args):
+    root = repo_root()
+    run = _latest_run(root, args.ref)
+    if not run:
+        die("no run for '%s'" % args.ref)
+    path = os.path.join(rx_dir(root), "runs", run["run_id"], "log.txt")
+    if not os.path.exists(path):
+        die("no log for %s" % run["run_id"])
+    with open(path) as f:
+        data = f.read()
+    if args.head:
+        sys.stdout.write(data[:args.bytes])
+    else:
+        sys.stdout.write(data[-args.bytes:])
+
+
+def cmd_artifacts(args):
+    root = repo_root()
+    run = _latest_run(root, args.ref)
+    if not run:
+        die("no run for '%s'" % args.ref)
+    base = os.path.join(rx_dir(root), "runs", run["run_id"], "artifacts")
+    if args.key:
+        path = os.path.join(base, args.key)
+        if not os.path.isfile(path):
+            die("no artifact '%s'" % args.key)
+        with open(path, errors="replace") as f:
+            sys.stdout.write(f.read())
+        return
+    rows = []
+    for r, _d, files in os.walk(base):
+        for name in files:
+            p = os.path.join(r, name)
+            rows.append([os.path.relpath(p, base), "%d" % os.path.getsize(p)])
+    fmt_table(sorted(rows), ["key", "bytes"])
+
+
+def cmd_eval(args):
+    args.key = "EVAL.md"
+    cmd_artifacts(args)
+
+
+def cmd_metrics(args):
+    root = repo_root()
+    run = _latest_run(root, args.ref)
+    if not run:
+        die("no run for '%s'" % args.ref)
+    tb = os.path.join(rx_dir(root), "runs", run["run_id"], "tb")
+    summ = rx_tb.summarize(tb)
+    if not summ:
+        die("no scalar metrics found in %s" % tb)
+    rows = [[t, "%.6g" % s["last"], "%.6g" % s["min"], "%.6g" % s["max"],
+             str(s["last_step"]), str(s["n"])] for t, s in sorted(summ.items())]
+    fmt_table(rows, ["tag", "last", "min", "max", "last_step", "n"])
+
+
+def cmd_desc(args):
+    root = repo_root()
+    exps = load_experiments(root)
+    slug = args.slug if args.slug in exps else slugify(args.slug)
+    if slug not in exps:
+        die("no experiment '%s'" % args.slug)
+    path = exp_meta_path(root, slug)
+    m = load_json(path)
+    if args.set is not None:
+        m["description"] = args.set
+        save_json(path, m)
+        print("description updated for %s" % slug)
+    elif args.stdin:
+        m["description"] = sys.stdin.read()
+        save_json(path, m)
+        print("description updated for %s" % slug)
+    else:
+        print(m.get("description") or "")
+
+
+def cmd_query(args):
+    import sqlite3
+    root = repo_root()
+    db = sqlite3.connect(":memory:")
+    db.execute("create table experiments(slug,title,parent_slug,branch,parent_branch,description,created)")
+    db.execute("create table runs(run_id,slug,branch,commit_sha,status,started,ended,exit_code,dirty)")
+    db.execute("create table metrics(run_id,branch,tag,n,min,max,first,last,last_step)")
+    for m in load_experiments(root).values():
+        db.execute("insert into experiments values(?,?,?,?,?,?,?)",
+                   (m["slug"], m["title"], m.get("parent_slug"), m["branch"],
+                    m.get("parent_branch"), m.get("description"), m.get("created")))
+    for m in load_runs(root):
+        db.execute("insert into runs values(?,?,?,?,?,?,?,?,?)",
+                   (m["run_id"], m.get("slug"), m["branch"], m["commit"], m["status"],
+                    m.get("started"), m.get("ended"), m.get("exit_code"), int(m.get("dirty", False))))
+        for tag, s in (m.get("metrics") or {}).items():
+            db.execute("insert into metrics values(?,?,?,?,?,?,?,?,?)",
+                       (m["run_id"], m["branch"], tag, s["n"], s["min"], s["max"],
+                        s["first"], s["last"], s["last_step"]))
+    try:
+        cur = db.execute(args.sql)
+    except sqlite3.Error as e:
+        die("SQL error: %s" % e)
+    rows = cur.fetchall()
+    cols = [d[0] for d in cur.description] if cur.description else []
+    fmt_table([[("" if c is None else c) for c in r] for r in rows], cols)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="rx", description="local git-native experiment runner")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="initialize .rx/ in the current git repo")
+    s.add_argument("--baseline", help="baseline branch (default: current branch)")
+    s.add_argument("--cmd", help="the fixed run command for every node")
+    s.add_argument("--uv", action="store_true",
+                   help="build each run's env with `uv sync` from its committed pyproject/uv.lock")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("cmd", help="view or set the run command")
+    s.add_argument("--set", metavar="COMMAND")
+    s.set_defaults(fn=cmd_cmd)
+
+    s = sub.add_parser("new", help="create an experiment branch off a parent")
+    s.add_argument("title")
+    s.add_argument("--parent", help="parent slug/branch (default: baseline)")
+    s.add_argument("--desc", help="the concrete change / hypothesis")
+    s.set_defaults(fn=cmd_new)
+
+    s = sub.add_parser("run", help="run the fixed command locally on a branch")
+    s.add_argument("branch", nargs="?", help="slug/branch (default: current)")
+    s.add_argument("--detach", action="store_true", help="run in background")
+    s.add_argument("--force", action="store_true", help="run even with no diff vs parent")
+    s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("_worker", help=argparse.SUPPRESS)
+    s.add_argument("run_id")
+    s.add_argument("--detached", action="store_true")
+    s.set_defaults(fn=lambda a: _run_worker(repo_root(), a.run_id, a.detached))
+
+    s = sub.add_parser("wait", help="block until a run finishes (or first completion)")
+    s.add_argument("branch", nargs="?", help="branch/slug; omit for project mode")
+    s.add_argument("--interval", type=float, default=3.0)
+    s.add_argument("--timeout", type=float, default=86400.0)
+    s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("tree", help="print the experiment tree")
+    s.set_defaults(fn=cmd_tree)
+
+    s = sub.add_parser("runs", help="list runs")
+    s.set_defaults(fn=cmd_runs)
+
+    s = sub.add_parser("status", help="show a node's branch/parent/latest run + diff recipe")
+    s.add_argument("ref")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("logs", help="read a run's terminal log")
+    s.add_argument("ref")
+    s.add_argument("--head", action="store_true")
+    s.add_argument("--bytes", type=int, default=65536)
+    s.set_defaults(fn=cmd_logs)
+
+    s = sub.add_parser("artifacts", aliases=["artifact"], help="list/read a run's artifacts")
+    s.add_argument("ref")
+    s.add_argument("key", nargs="?")
+    s.set_defaults(fn=cmd_artifacts)
+
+    s = sub.add_parser("eval", help="print a run's EVAL.md artifact")
+    s.add_argument("ref")
+    s.set_defaults(fn=cmd_eval)
+
+    s = sub.add_parser("metrics", help="print TensorBoard scalar summaries for a run")
+    s.add_argument("ref")
+    s.set_defaults(fn=cmd_metrics)
+
+    s = sub.add_parser("desc", help="view/set an experiment's notes")
+    s.add_argument("slug")
+    s.add_argument("--set", metavar="TEXT")
+    s.add_argument("--stdin", action="store_true")
+    s.set_defaults(fn=cmd_desc)
+
+    s = sub.add_parser("query", help="run read-only SQL over experiments/runs/metrics")
+    s.add_argument("sql")
+    s.set_defaults(fn=cmd_query)
+
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

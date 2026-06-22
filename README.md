@@ -1,4 +1,4 @@
-# reproducer — local, git-native experiment runner (`rx`)
+# rx — local, git-native experiment runner
 
 A from-scratch, **local-first** take on the OpenResearch (`orx`) workflow. It
 keeps the parts of `orx` that make fast reproductions efficient — the git
@@ -14,7 +14,7 @@ is pure Python stdlib + git. `tensorboard` is optional (only for charting).
 the diff is the hypothesis. Only its cloud compute and its DuckDB "evidence" store
 are proprietary, and both have clean local equivalents:
 
-| orx | reproducer |
+| orx | rx |
 |---|---|
 | experiment = `orx/<slug>` branch | experiment = `exp/<slug>` branch (`rx new`) |
 | fixed run command on every node | `run_command` in `.rx/config.json` (`rx cmd`) |
@@ -27,7 +27,7 @@ are proprietary, and both have clean local equivalents:
 
 ## Layout
 ```
-reproducer/
+rx/
   rx              # the CLI (executable; python3 stdlib only)
   rx_tb.py        # zero-dependency TensorBoard scalar writer + reader
   SKILL.md        # the methodology (cardinal rules + reproduction loop)
@@ -36,17 +36,17 @@ reproducer/
 
 ## Install
 ```sh
-chmod +x reproducer/rx
-ln -s "$PWD/reproducer/rx" ~/.local/bin/rx      # or add reproducer/ to PATH
+chmod +x rx/rx
+ln -s "$PWD/rx/rx" ~/.local/bin/rx      # or add rx/ to PATH
 ```
 To use the skill in Claude Code, copy/symlink this folder into your skills dir:
 ```sh
-ln -s "$PWD/reproducer" ~/.claude/skills/reproducer
+ln -s "$PWD/rx" ~/.claude/skills/rx
 ```
 
 ## 60-second tour (the included demo)
 ```sh
-mkdir demo && cp reproducer/examples/quadratic/* demo/ && cd demo
+mkdir demo && cp rx/examples/quadratic/* demo/ && cd demo
 git init -q && git add -A && git commit -qm "baseline: quadratic seed"
 
 rx init --cmd "bash run.sh"     # record the fixed run command

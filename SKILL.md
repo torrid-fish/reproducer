@@ -1,9 +1,9 @@
 ---
-name: reproducer
+name: rx
 description: Drive fast, local ML reproductions with the `rx` CLI — a git-native experiment tree where every node is a branch, runs execute on this machine, and metrics are captured as TensorBoard event files. Use whenever the user wants to reproduce a paper/result locally, run a structured sweep of experiments, or iterate toward a goal under a compute budget without cloud infrastructure.
 ---
 
-# Reproducer (`rx`)
+# rx
 
 `rx` drives local ML research the way OpenResearch drives cloud research, minus
 the cloud. Experiments are **git branches**, runs execute as **local

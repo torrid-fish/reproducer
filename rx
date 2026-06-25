@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,40 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rx_tb  # noqa: E402
 
 TERMINAL = {"done", "failed", "cancelled"}
+
+# The committed SLURM job template scaffolded by `rx init --launcher slurm`.
+# The user owns the #SBATCH resource block and the env-setup section; rx owns
+# --output/--error/--job-name, the RX_* contract, the worktree cd and the run
+# command, all injected at submit time (see _render_sbatch).
+SLURM_TEMPLATE = """\
+#!/bin/bash
+# rx SLURM job template -- COMMIT this file on every branch that runs under SLURM.
+#
+# rx assembles the real submission script at `rx run` time from THIS file:
+#   * it keeps your #SBATCH resource block below (varying it per branch -- more
+#     GPUs, longer time, a different partition -- is a first-class hypothesis,
+#     cardinal rule 2: a resource change is a real branch diff);
+#   * it injects the RX_* contract (RX_RUN_DIR / RX_TB_DIR / RX_ARTIFACTS_DIR),
+#     a `cd` into the run's isolated worktree, the uv env build (with --uv), and
+#     the fixed run command;
+#   * it OWNS --output/--error/--job-name (the log path points into the run dir),
+#     so setting those here has no effect.
+#
+# === 1) Resource block: edit freely; this IS the committed hypothesis. ========
+#SBATCH --partition=gpu
+#SBATCH --gres=gpu:1
+#SBATCH --time=01:00:00
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+
+# === 2) Environment setup (optional) ==========================================
+# Lines between the markers run on the compute node BEFORE the run command,
+# after rx has exported the RX_* contract and cd'd into the worktree. Uncomment
+# what your cluster needs. (With `rx init --uv`, rx builds the venv for you.)
+# rx:env-setup
+# module load cuda/12.4
+# rx:end-env-setup
+"""
 
 
 # --- small helpers ---------------------------------------------------------
@@ -160,13 +195,17 @@ def cmd_init(args):
     if os.path.exists(config_path(root)) and not args.force:
         die(".rx already initialized (use --force to overwrite config)")
     baseline = args.baseline or current_branch(root)
+    launcher = args.launcher or "local"
     cfg = {
         "baseline_branch": baseline,
         "run_command": args.cmd,
         "artifacts_dir": "artifacts",
         "env_manager": "uv" if args.uv else None,
+        "launcher": launcher,
         "created": now(),
     }
+    if launcher == "slurm":
+        cfg["slurm_template"] = "slurm/job.sbatch"
     save_json(config_path(root), cfg)
     os.makedirs(os.path.join(rxd, "experiments"), exist_ok=True)
     os.makedirs(os.path.join(rxd, "runs"), exist_ok=True)
@@ -186,7 +225,21 @@ def cmd_init(args):
     print("  baseline branch : %s" % baseline)
     print("  run command     : %s" % (args.cmd or "(unset -- run `rx cmd --set \"<command>\"`)"))
     print("  env manager     : %s" % (cfg["env_manager"] or "(none -- runs use the ambient interpreter)"))
+    print("  launcher        : %s" % launcher)
     print("  gitignored      : .rx/  artifacts/  .venv/")
+    if launcher == "slurm":
+        tmpl_path = os.path.join(root, cfg["slurm_template"])
+        if os.path.exists(tmpl_path):
+            print("  slurm template  : %s  (exists -- leaving as is)" % cfg["slurm_template"])
+        else:
+            os.makedirs(os.path.dirname(tmpl_path), exist_ok=True)
+            with open(tmpl_path, "w") as f:
+                f.write(SLURM_TEMPLATE)
+            print("  slurm template  : %s  (scaffolded)" % cfg["slurm_template"])
+        print("  NOTE: each `rx run` does `sbatch` and tracks the SLURM job id -- no babysitter")
+        print("        process. Edit the #SBATCH block in %s, then" % cfg["slurm_template"])
+        print("        `git add %s` and commit it on the baseline (and every branch)." % cfg["slurm_template"])
+        print("        The repo must live on a filesystem the compute nodes can see.")
     if args.uv:
         print("  NOTE: commit pyproject.toml AND uv.lock on every branch so each run's env is reproducible.")
 
@@ -274,14 +327,25 @@ def cmd_run(args):
     os.makedirs(os.path.join(run_dir, "tb"), exist_ok=True)
     workdir = os.path.join(rx_dir(root), "worktrees", run_id)
     artifacts_dir = os.path.join(workdir, cfg.get("artifacts_dir", "artifacts"))
+    launcher = cfg.get("launcher", "local")
     meta = {
         "run_id": run_id, "branch": branch, "slug": exp["slug"] if exp else None,
         "commit": commit, "command": cmd, "workdir": workdir, "artifacts_dir": artifacts_dir,
-        "status": "pending", "created": now(), "started": None, "ended": None,
-        "exit_code": None, "metrics": {},
+        "launcher": launcher, "status": "pending", "created": now(), "started": None,
+        "ended": None, "exit_code": None, "metrics": {},
     }
     save_json(os.path.join(run_dir, "meta.json"), meta)
     git("worktree", "add", "--quiet", "--detach", workdir, commit, root=root)
+
+    if launcher == "slurm":
+        _submit_slurm(root, run_id)
+        if not args.detach:
+            try:
+                _poll_until_done(root, run_id, interval=10.0)
+            except KeyboardInterrupt:
+                ref = exp["slug"] if exp else branch
+                print("\n(interrupted; the SLURM job keeps running -- `rx wait %s`)" % ref)
+        return
 
     if args.detach:
         self = os.path.abspath(__file__)
@@ -418,9 +482,251 @@ def _run_worker(root, run_id, detached):
                       (tag, s["last"], s["min"], s["max"], s["n"]))
 
 
+# --- SLURM launcher --------------------------------------------------------
+#
+# On SLURM a run is a job the SCHEDULER owns, not a subprocess rx babysits. So
+# rx submits with `sbatch --parsable`, stores the JOB ID as the durable run
+# handle, and derives state from `sacct`/`squeue` -- surviving a dropped login
+# session, and letting `rx wait` poll the queue once for every in-flight job.
+
+def _render_sbatch(cfg, meta, run_dir, workdir, template_path):
+    """Assemble the per-run submission script: the committed template's #SBATCH
+    resource block + env-setup section, plus the rx-managed contract (log path,
+    shared-FS preflight, RX_* exports, worktree cd, uv build, run command)."""
+    with open(template_path) as f:
+        tmpl = f.read().splitlines()
+    directives, env_setup, in_env = [], [], False
+    for ln in tmpl:
+        st = ln.strip()
+        if st == "# rx:env-setup":
+            in_env = True
+            continue
+        if st == "# rx:end-env-setup":
+            in_env = False
+            continue
+        if in_env:
+            env_setup.append(ln)
+            continue
+        if st.startswith("#SBATCH"):
+            if re.search(r"--(output|error|job-name)\b|--(output|error|job-name)=|\s-[oeJ]\b", st):
+                continue  # rx owns these
+            directives.append(st)
+
+    rid = meta["run_id"]
+    art = meta["artifacts_dir"]
+    tb = os.path.join(run_dir, "tb")
+    log = os.path.join(run_dir, "log.txt")
+    q = shlex.quote
+    venv = os.path.join(workdir, ".venv")
+    L = ["#!/bin/bash",
+         "#SBATCH --job-name=rx-%s" % rid,
+         "#SBATCH --output=%s" % log,
+         "#SBATCH --open-mode=append"]
+    L += directives
+    L += ["",
+          "# --- rx-managed below (generated per run; do not hand-edit) ---",
+          "# Preflight: turn the opaque 'shared FS not mounted here' failure into a",
+          "# clear message instead of a downstream signal.",
+          "if [ ! -d %s ] || [ ! -d %s ]; then" % (q(run_dir), q(workdir)),
+          '  echo "rx: shared-FS check FAILED on $(hostname): the run dir or worktree is not visible here." >&2',
+          '  echo "rx: is the repo on a filesystem mounted on this partition? worktree=%s" >&2' % workdir,
+          "  exit 78",
+          "fi",
+          "export RX_RUN_ID=%s" % q(rid),
+          "export RX_RUN_DIR=%s" % q(run_dir),
+          "export RX_ARTIFACTS_DIR=%s" % q(art),
+          "export RX_TB_DIR=%s" % q(tb),
+          "export PYTHONUNBUFFERED=1",
+          # rx_tb.py is staged into the run dir (shared FS), so `import rx_tb`
+          # works on the compute node exactly like it does locally.
+          "export PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}" % q(run_dir),
+          "mkdir -p %s %s" % (q(art), q(tb)),
+          "cd %s || { echo 'rx: cannot cd into worktree' >&2; exit 78; }" % q(workdir)]
+    if env_setup:
+        L += ["", "# --- user environment setup ---"] + env_setup
+    if cfg.get("env_manager") == "uv":
+        L += ["",
+              "# --- rx: build this node's env from its COMMITTED lockfile ---",
+              'if ! command -v uv >/dev/null 2>&1; then echo "rx: env_manager=uv but uv is not on PATH here" >&2; exit 127; fi',
+              "if [ -f uv.lock ]; then",
+              "  uv sync --frozen || exit $?",
+              "else",
+              '  echo "rx: WARNING no uv.lock committed on this branch -- env is not pinned/reproducible." >&2',
+              "  uv sync || exit $?",
+              "fi",
+              "export VIRTUAL_ENV=%s" % q(venv),
+              "export PATH=%s:$PATH" % q(os.path.join(venv, "bin")),
+              "uv pip freeze > %s 2>/dev/null || true" % q(os.path.join(art, "requirements.lock.txt"))]
+    L += ["", "# --- rx: the fixed run command ---", meta["command"], ""]
+    return "\n".join(L)
+
+
+def _submit_slurm(root, run_id):
+    run_dir = os.path.join(rx_dir(root), "runs", run_id)
+    meta = load_json(os.path.join(run_dir, "meta.json"))
+    cfg = load_config(root)
+    workdir = meta["workdir"]
+
+    def _abort(reason, msg=None):
+        git("worktree", "remove", "--force", workdir, root=root, check=False)
+        meta["status"] = "failed"
+        meta["reason"] = reason
+        meta["ended"] = now()
+        save_json(os.path.join(run_dir, "meta.json"), meta)
+        die(msg or reason)
+
+    if shutil.which("sbatch") is None:
+        _abort("sbatch not found", "launcher=slurm but `sbatch` is not on PATH.")
+    tmpl_rel = cfg.get("slurm_template", "slurm/job.sbatch")
+    tmpl = os.path.join(workdir, tmpl_rel)
+    if not os.path.exists(tmpl):
+        _abort("missing slurm template '%s'" % tmpl_rel,
+               "launcher=slurm but '%s' is not committed on this branch.\n"
+               "    `rx init --launcher slurm` scaffolds it; edit the #SBATCH block "
+               "and commit it on the branch." % tmpl_rel)
+    # Cheap login-side heuristic; the in-job preflight is the real guard.
+    rp = os.path.realpath(run_dir)
+    if rp.startswith("/tmp/") or rp.startswith("/dev/shm") or "/scratch.local/" in rp:
+        print("rx: WARNING %s looks node-local; compute nodes may not see it." % rp,
+              file=sys.stderr)
+
+    script_path = os.path.join(run_dir, "job.sbatch")
+    with open(script_path, "w") as f:
+        f.write(_render_sbatch(cfg, meta, run_dir, workdir, tmpl))
+    # Stage rx_tb into the (shared) run dir so the compute node can import it.
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "rx_tb.py"),
+                os.path.join(run_dir, "rx_tb.py"))
+
+    r = subprocess.run(["sbatch", "--parsable", script_path], cwd=root,
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        _abort("sbatch failed: %s" % (r.stderr or "").strip(),
+               "sbatch failed: %s" % (r.stderr or "").strip())
+    job_id = r.stdout.strip().split(";")[0].strip()
+    meta["job_id"] = job_id
+    meta["status"] = "submitted"
+    meta["slurm_state"] = "SUBMITTED"
+    save_json(os.path.join(run_dir, "meta.json"), meta)
+    ref = meta.get("slug") or meta["branch"]
+    print("submitted %s as SLURM job %s" % (run_id, job_id))
+    print("  state: rx runs     follow: rx logs %s     wait: rx wait %s" % (run_id, ref))
+    return job_id
+
+
+def _map_slurm_state(state):
+    """Map a SLURM job state to an rx status (rich terminal mapping kept in
+    meta['slurm_state'] so the reason -- TIMEOUT vs OOM vs FAILED -- survives)."""
+    s = (state or "").upper().split()[0] if state else ""
+    if s in ("PENDING", "CONFIGURING", "REQUEUED", "REQUEUE_HOLD", "RESIZING", "SUSPENDED"):
+        return "pending"
+    if s in ("RUNNING", "COMPLETING", "STAGE_OUT", "SIGNALING"):
+        return "running"
+    if s == "COMPLETED":
+        return "done"
+    if s.startswith("CANCEL"):
+        return "cancelled"
+    # FAILED, TIMEOUT, OUT_OF_MEMORY, NODE_FAIL, BOOT_FAIL, DEADLINE, PREEMPTED, ...
+    return "failed" if s else "running"
+
+
+def _parse_exit(exit_code):
+    """SLURM ExitCode is 'rc:signal' -- collapse to a single int (128+sig if killed)."""
+    if not exit_code:
+        return None
+    try:
+        parts = exit_code.split(":")
+        rc = int(parts[0])
+        sig = int(parts[1]) if len(parts) > 1 else 0
+        return rc if rc else (128 + sig if sig else 0)
+    except (ValueError, IndexError):
+        return None
+
+
+def _slurm_query(job_ids):
+    """Return {job_id: {state, exit_code, reason}} for the given jobs. squeue
+    covers live (pending/running) jobs without accounting; sacct is authoritative
+    once a job leaves the queue and carries the exit code + reason."""
+    out = {}
+    job_ids = [j for j in job_ids if j]
+    if not job_ids:
+        return out
+    ids = ",".join(job_ids)
+    r = subprocess.run(["squeue", "-h", "-j", ids, "-o", "%i|%T|%r"],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            f = line.split("|")
+            if len(f) >= 2:
+                jid = f[0].split("_")[0].strip()
+                out[jid] = {"state": f[1].strip(), "exit_code": None,
+                            "reason": f[2].strip() if len(f) > 2 else ""}
+    if shutil.which("sacct"):
+        r = subprocess.run(["sacct", "-n", "-P", "-j", ids,
+                            "--format=JobID,State,ExitCode,Reason"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                f = line.split("|")
+                if len(f) < 3:
+                    continue
+                jid = f[0].strip()
+                if "." in jid:  # skip step rows (.batch / .extern)
+                    continue
+                out[jid] = {"state": f[1].strip(), "exit_code": f[2].strip(),
+                            "reason": f[3].strip() if len(f) > 3 else ""}
+    return out
+
+
+def _finalize_slurm(root, meta, q):
+    """A SLURM job reached a terminal state: collect its artifacts and metrics
+    (both already on the shared FS, so this survives an OOM/TIMEOUT kill), record
+    the rich state, and tear down the worktree."""
+    run_dir = os.path.join(rx_dir(root), "runs", meta["run_id"])
+    artifacts_src = meta.get("artifacts_dir")
+    dest = os.path.join(run_dir, "artifacts")
+    if artifacts_src and os.path.isdir(artifacts_src):
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        shutil.copytree(artifacts_src, dest)
+    meta["metrics"] = rx_tb.summarize(os.path.join(run_dir, "tb"))
+    state = q.get("state", "")
+    status = _map_slurm_state(state)
+    meta["slurm_state"] = state
+    meta["exit_code"] = _parse_exit(q.get("exit_code"))
+    meta["status"] = status
+    if status != "done":
+        reason = q.get("reason") or ""
+        meta["reason"] = state if reason in ("", "None") else "%s (%s)" % (state, reason)
+    if not meta.get("started"):
+        meta["started"] = meta.get("started") or now()
+    meta["ended"] = meta.get("ended") or now()
+    save_json(os.path.join(run_dir, "meta.json"), meta)
+    git("worktree", "remove", "--force", meta["workdir"], root=root, check=False)
+
+
+def _poll_until_done(root, run_id, interval):
+    """Foreground SLURM run: poll the scheduler until terminal, then print the
+    result. Interrupting this loop leaves the job running -- reconcile catches it."""
+    while True:
+        _reconcile(root)
+        m = load_json(os.path.join(rx_dir(root), "runs", run_id, "meta.json"))
+        if m["status"] in TERMINAL:
+            extra = ("  %s" % m["reason"]) if m.get("reason") else ""
+            print("== %s: %s (exit %s)%s ==" % (run_id, m["status"], m.get("exit_code"), extra))
+            for tag, s in (m.get("metrics") or {}).items():
+                print("   %-24s last=%.6g  min=%.6g  max=%.6g  (n=%d)" %
+                      (tag, s["last"], s["min"], s["max"], s["n"]))
+            return
+        time.sleep(interval)
+
+
 def _reconcile(root):
-    """Mark detached runs whose process died without finishing as failed."""
-    for m in load_runs(root):
+    """Bring run states up to date: local runs by PID liveness, SLURM runs by a
+    single batched scheduler query for every in-flight job."""
+    runs = load_runs(root)
+    for m in runs:
+        if m.get("launcher", "local") == "slurm":
+            continue
         if m["status"] == "running":
             pidf = os.path.join(rx_dir(root), "runs", m["run_id"], "pid")
             pid = None
@@ -440,6 +746,25 @@ def _reconcile(root):
                 m["status"] = "failed"
                 m["ended"] = now()
                 save_json(os.path.join(rx_dir(root), "runs", m["run_id"], "meta.json"), m)
+
+    inflight = [m for m in runs if m.get("launcher") == "slurm"
+                and m["status"] not in TERMINAL and m.get("job_id")]
+    if not inflight:
+        return
+    info = _slurm_query([m["job_id"] for m in inflight])
+    for m in inflight:
+        q = info.get(m["job_id"])
+        if not q:
+            continue  # scheduler doesn't know it yet (e.g. accounting lag)
+        status = _map_slurm_state(q.get("state"))
+        if status in TERMINAL:
+            _finalize_slurm(root, m, q)
+        elif status != m["status"] or m.get("slurm_state") != q.get("state"):
+            m["status"] = status
+            m["slurm_state"] = q.get("state")
+            if status == "running" and not m.get("started"):
+                m["started"] = now()
+            save_json(os.path.join(rx_dir(root), "runs", m["run_id"], "meta.json"), m)
 
 
 def cmd_wait(args):
@@ -523,9 +848,14 @@ def cmd_runs(args):
         if m.get("metrics"):
             k = sorted(m["metrics"])[0]
             metric = "%s=%.4g" % (k, m["metrics"][k]["last"])
+        # Surface why a run ended the way it did: a reason (TIMEOUT/OOM/...) when
+        # set, else the live SLURM state or job handle.
+        info = m.get("reason") or ""
+        if not info and m.get("launcher") == "slurm":
+            info = m.get("slurm_state") or (("job %s" % m["job_id"]) if m.get("job_id") else "")
         rows.append([m["run_id"], m["branch"], m["status"],
-                     (m.get("started") or "")[:19], str(m.get("exit_code")), metric])
-    fmt_table(rows, ["run_id", "branch", "status", "started", "exit", "metric"])
+                     (m.get("started") or "")[:19], str(m.get("exit_code")), metric, info])
+    fmt_table(rows, ["run_id", "branch", "status", "started", "exit", "metric", "info"])
 
 
 def _latest_run(root, ref):
@@ -552,6 +882,11 @@ def cmd_status(args):
     if run:
         print("latest run    : %s  [%s]" % (run["run_id"], run["status"]))
         print("commit        : %s" % run["commit"])
+        if run.get("launcher") == "slurm":
+            print("launcher      : slurm (job %s, state %s)" %
+                  (run.get("job_id"), run.get("slurm_state")))
+        if run.get("reason"):
+            print("reason        : %s" % run["reason"])
         if exp and exp.get("parent_branch"):
             print("diff vs parent: git diff %s...%s" % (exp["parent_branch"], run["commit"]))
     else:
@@ -639,16 +974,18 @@ def cmd_query(args):
     root = repo_root()
     db = sqlite3.connect(":memory:")
     db.execute("create table experiments(slug,title,parent_slug,branch,parent_branch,description,created)")
-    db.execute("create table runs(run_id,slug,branch,commit_sha,status,started,ended,exit_code,dirty)")
+    db.execute("create table runs(run_id,slug,branch,commit_sha,status,started,ended,"
+               "exit_code,dirty,launcher,job_id,slurm_state,reason)")
     db.execute("create table metrics(run_id,branch,tag,n,min,max,first,last,last_step)")
     for m in load_experiments(root).values():
         db.execute("insert into experiments values(?,?,?,?,?,?,?)",
                    (m["slug"], m["title"], m.get("parent_slug"), m["branch"],
                     m.get("parent_branch"), m.get("description"), m.get("created")))
     for m in load_runs(root):
-        db.execute("insert into runs values(?,?,?,?,?,?,?,?,?)",
+        db.execute("insert into runs values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (m["run_id"], m.get("slug"), m["branch"], m["commit"], m["status"],
-                    m.get("started"), m.get("ended"), m.get("exit_code"), int(m.get("dirty", False))))
+                    m.get("started"), m.get("ended"), m.get("exit_code"), int(m.get("dirty", False)),
+                    m.get("launcher", "local"), m.get("job_id"), m.get("slurm_state"), m.get("reason")))
         for tag, s in (m.get("metrics") or {}).items():
             db.execute("insert into metrics values(?,?,?,?,?,?,?,?,?)",
                        (m["run_id"], m["branch"], tag, s["n"], s["min"], s["max"],
@@ -671,6 +1008,8 @@ def main():
     s.add_argument("--cmd", help="the fixed run command for every node")
     s.add_argument("--uv", action="store_true",
                    help="build each run's env with `uv sync` from its committed pyproject/uv.lock")
+    s.add_argument("--launcher", choices=["local", "slurm"], default="local",
+                   help="where runs execute: local subprocess (default) or a SLURM job (`sbatch`)")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_init)
 
@@ -684,9 +1023,10 @@ def main():
     s.add_argument("--desc", help="the concrete change / hypothesis")
     s.set_defaults(fn=cmd_new)
 
-    s = sub.add_parser("run", help="run the fixed command locally on a branch")
+    s = sub.add_parser("run", help="run the fixed command on a branch (local subprocess or SLURM job)")
     s.add_argument("branch", nargs="?", help="slug/branch (default: current)")
-    s.add_argument("--detach", action="store_true", help="run in background")
+    s.add_argument("--detach", action="store_true",
+                   help="return immediately (local: background process; slurm: after submit)")
     s.add_argument("--force", action="store_true", help="run even with no diff vs parent")
     s.set_defaults(fn=cmd_run)
 

@@ -18,7 +18,7 @@ are proprietary, and both have clean local equivalents:
 |---|---|
 | experiment = `orx/<slug>` branch | experiment = `exp/<slug>` branch (`rx new`) |
 | fixed run command on every node | `run_command` in `.rx/config.json` (`rx cmd`) |
-| run = cloud-provisioned execution | run = local subprocess in an isolated git worktree (`rx run`) |
+| run = cloud-provisioned execution | run = local subprocess **or** a SLURM job, by launcher (`rx run`) |
 | fresh container per run (clean env) | fresh worktree + `uv sync --frozen` per run (`--uv`) |
 | `.openresearch/artifacts/` → cloud | `$RX_ARTIFACTS_DIR` → `.rx/runs/<id>/artifacts/` |
 | W&B metrics | TensorBoard event files in `$RX_TB_DIR` |
@@ -74,6 +74,39 @@ touched (runs live in `.rx/worktrees/<id>`, removed after each run). Commit
 freeze`) + the python version and lock hash as provenance. Verified end-to-end: two branches
 pinning different `six` versions each ran against their own pinned version.
 
+## Launchers — local (default) or SLURM
+A **launcher** decides *where* a run executes; pick it once at `rx init`. The
+experiment tree, the fixed-run-command contract, and the EVAL/metrics round-trip
+are identical across launchers.
+
+- **`--launcher local`** (default): a run is a subprocess `rx` owns, in an
+  isolated worktree on this machine.
+- **`--launcher slurm`**: a run is a **SLURM job the scheduler owns**. `rx run`
+  does `sbatch --parsable` and stores the **job id** as the durable run handle;
+  state comes from `sacct`/`squeue`, not a babysitter process — so a run survives
+  a dropped login session, and `rx wait` polls the queue once for every in-flight
+  job. Terminal states map richly: `COMPLETED`→`done`, while
+  `TIMEOUT`/`OUT_OF_MEMORY`/`FAILED`/`CANCELLED` each surface their reason in
+  `rx runs` and `rx status`.
+
+```sh
+rx init --launcher slurm --cmd "python train.py"   # scaffolds slurm/job.sbatch
+#   …edit the #SBATCH resource block (partition/gres/time/mem)…
+git add slurm/job.sbatch && git commit -m "slurm: resources"
+rx run --detach            # → `sbatch`; tracks the job id
+rx wait && rx runs         # reconcile against the scheduler
+```
+The committed `slurm/job.sbatch` has two user-owned zones — the **`#SBATCH`
+resource block** (changing it per branch is a first-class hypothesis) and an
+optional **env-setup** section (`module load` / `conda`, between the
+`# rx:env-setup` markers). `rx` injects the rest at submit time: the log path,
+the `RX_*` contract (so `import rx_tb` works on the compute node — it's staged
+into the shared run dir), the worktree `cd`, the `--uv` env build, and the run
+command. **The repo must live on a filesystem the compute nodes can see**; the
+generated script preflights this and fails with a clear message (not an opaque
+signal) if it can't. See `examples/quadratic/slurm/job.sbatch` for a reference
+template and `SKILL.md` for the full workflow.
+
 ## Logging metrics from your experiment code
 `rx` sets `RX_TB_DIR`, `RX_ARTIFACTS_DIR`, `RX_RUN_DIR` and puts `rx_tb` on
 `PYTHONPATH`. Either use the bundled zero-dependency writer:
@@ -89,7 +122,8 @@ standard CRC32C test vector). Write an `EVAL.md` (and any breakdowns/rollouts) t
 `os.environ["RX_ARTIFACTS_DIR"]` to read back with `rx eval` / `rx artifact`.
 
 ## What's intentionally omitted vs orx
-- **Cloud compute / provisioning** — runs are local only.
+- **Cloud compute / provisioning** — runs are local or on your own SLURM cluster;
+  there's no managed cloud backend.
 - **Literature search (`orx lit`/`paper`)** — use the `deep-research` skill or a
   browser; not part of the local loop.
 - **Report upload** — write a local `report.md`; there's no board to publish to.

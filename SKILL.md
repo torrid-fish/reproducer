@@ -74,6 +74,57 @@ command. Consequences:
 Without `--uv`, runs use the ambient interpreter (`PATH`), and keeping envs
 correct is on you — prefer `--uv` for any project with real dependencies.
 
+### Launchers — local subprocess (default) or SLURM job
+A **launcher** decides *where* a run executes. It is chosen once at `rx init`
+and is orthogonal to everything else (the tree, the run command, EVAL/metrics
+all work identically across launchers).
+
+- **`--launcher local`** (default) — a run is a subprocess `rx` owns on this
+  machine, in an isolated worktree. `rx run` (foreground) streams its output;
+  `--detach` backgrounds it.
+- **`--launcher slurm`** — a run is a **SLURM job the scheduler owns**. `rx run`
+  does `sbatch` and stores the **job id** as the durable run handle; run state is
+  derived from `sacct`/`squeue`, *not* from a local process. So there is **no
+  babysitter process**: a run survives a dropped login session, and `rx wait`
+  polls the queue once for every in-flight job. Terminal states are mapped
+  richly — `COMPLETED`→`done`, and `TIMEOUT`/`OUT_OF_MEMORY`/`FAILED`/`CANCELLED`
+  each surface their reason in `rx runs` / `rx status` (that distinction drives
+  the next hypothesis).
+
+#### SLURM setup (one-time)
+```sh
+rx init --launcher slurm --cmd "python train.py"   # scaffolds slurm/job.sbatch
+#   …edit the #SBATCH resource block in slurm/job.sbatch…
+git add slurm/job.sbatch && git commit -m "slurm: resources"   # COMMIT it
+```
+`slurm/job.sbatch` is a **committed** template with two user-owned zones:
+1. the **`#SBATCH` resource block** — partition / gres / time / mem. Because it
+   is committed per-branch, *changing resources is a first-class hypothesis*
+   (cardinal rule 2): "bump to 64 GPUs + grad-checkpointing" is a real branch
+   diff a child can carry.
+2. an optional **env-setup** section (between the `# rx:env-setup` markers) for
+   `module load` / `conda` / `source` lines that run on the compute node.
+
+`rx` owns the rest, injected at `rx run` time: `--output`/`--error`/`--job-name`
+(log path points into the run dir), the `RX_*` contract (`RX_TB_DIR` /
+`RX_ARTIFACTS_DIR` / `RX_RUN_DIR`), the `cd` into the run's worktree, the `--uv`
+env build, and the run command. `rx_tb` is staged into the (shared) run dir and
+put on `PYTHONPATH`, so `import rx_tb` works on the compute node exactly as it
+does locally.
+
+#### SLURM requirements & gotchas
+- **The repo must be on a filesystem the compute nodes can see** (a shared/parallel
+  FS, not `/tmp` or node-local scratch). The generated script preflights this and
+  fails with a clear *"shared-FS check FAILED on `<node>`"* message (exit 78)
+  instead of an opaque signal. `rx run` also warns at submit time if `.rx/`
+  resolves to an obviously node-local path.
+- `rx run` **submits and returns**; without `--detach` it then polls the queue
+  until the job is terminal and prints the result (Ctrl-C just stops watching —
+  the job keeps running and `rx wait` / `rx runs` reconcile it later).
+- Drive the per-completion loop exactly as for local runs (`rx wait` → `rx runs`
+  → act): on SLURM, "slots" are jobs you queue, and the scheduler — not `rx` —
+  decides when they run, so you can queue more than there are free GPUs.
+
 ### 2. Carve out a minimal reproduction (on a child, never the baseline)
 A faithful full repro is the control; a *minimal* one is what you iterate on.
 Branch a child and **shrink to the smallest config that still shows the paper's
@@ -142,7 +193,7 @@ tensorboard --logdir .rx/runs # chart every run together
 ## Command reference
 | Command | What it does |
 |---|---|
-| `rx init [--cmd "<c>"] [--uv] [--baseline <b>]` | Create `.rx/`, record the fixed run command; `--uv` builds each run's env from its committed lockfile. Git-ignores `.rx/`, `artifacts/`, `.venv/`. |
+| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--baseline <b>]` | Create `.rx/`, record the fixed run command; `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`. Git-ignores `.rx/`, `artifacts/`, `.venv/`. |
 | `rx cmd [--set "<c>"]` | View or set the run command. |
 | `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"]` | Create child branch `exp/<slug>` off a parent. |
 | `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, TB metrics. |

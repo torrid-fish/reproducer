@@ -19,6 +19,7 @@ each run into the right project/group/tags automatically.
 """
 
 import argparse
+import fnmatch
 import gzip
 import hashlib
 import io
@@ -311,6 +312,8 @@ def cmd_init(args):
         "wandb_mode": args.wandb_mode or "online",
         "created": now(),
     }
+    if getattr(args, "metric", None):
+        cfg["headline_metric"] = args.metric
     if launcher == "slurm":
         cfg["slurm_template"] = "slurm/job.sbatch"
     save_json(config_path(root), cfg)
@@ -328,6 +331,8 @@ def cmd_init(args):
     print("  run command     : %s" % (args.cmd or "(unset -- run `rx cmd --set \"<command>\"`)"))
     print("  env manager     : %s" % (cfg["env_manager"] or "(none -- runs use the ambient interpreter)"))
     print("  launcher        : %s" % launcher)
+    if cfg.get("headline_metric"):
+        print("  headline metric : %s  (shown per node; override with `rx metric <slug> --set`)" % cfg["headline_metric"])
     print("  wandb project   : %s  (mode: %s%s)" %
           (cfg["wandb_project"], cfg["wandb_mode"],
            ", entity %s" % cfg["wandb_entity"] if cfg["wandb_entity"] else ""))
@@ -517,6 +522,8 @@ def cmd_new(args):
         "description": args.desc or "",
         "created": now(),
     }
+    if getattr(args, "metric", None):
+        meta["metric"] = args.metric
     save_json(exp_meta_path(root, slug), meta)
     print("Created experiment '%s'" % args.title)
     print("  branch : %s  (off %s)" % (branch, parent_branch))
@@ -1039,6 +1046,54 @@ def cmd_wait(args):
     die("timeout: no completion within %ds" % args.timeout, code=2)
 
 
+# Metric basenames that read as a run's headline number. Used ONLY as a
+# fallback when no headline metric is configured for the study or experiment --
+# better than blind alphabetical order, but the real answer is to set one.
+_HEADLINE_HINTS = ("avg", "average", "mean", "overall", "accuracy", "acc",
+                   "score", "reward", "f1", "em", "pass@1")
+
+
+def _pick_metric(metrics, pattern=None):
+    """Choose the one (key, summary) pair to display for a run.
+
+    With a `pattern` -- an exact metric key, a glob ('eval/*'), or a plain
+    substring ('avg') -- return the matching metric (exact match wins, else the
+    first glob hit, else the first substring hit, in sorted order). With no
+    pattern, or a pattern that matches nothing this run logged, fall back to a
+    summary-ish metric (.../avg, accuracy, ...) and finally to sorted()[0] so a
+    node still shows *something*. Returns None only when there are no metrics."""
+    if not metrics:
+        return None
+    keys = sorted(metrics)
+    if pattern:
+        if pattern in metrics:
+            return pattern, metrics[pattern]
+        hits = [k for k in keys if fnmatch.fnmatch(k, pattern)]
+        if not hits:
+            low = pattern.lower()
+            hits = [k for k in keys if low in k.lower()]
+        if hits:
+            return hits[0], metrics[hits[0]]
+    for k in keys:
+        if k.rsplit("/", 1)[-1].lower() in _HEADLINE_HINTS:
+            return k, metrics[k]
+    return keys[0], metrics[keys[0]]
+
+
+def _headline_pattern(cfg, exps, slug):
+    """The display-metric pattern for an experiment: its own `metric` if set,
+    else the nearest ancestor's (so a choice made on a parent flows down to the
+    round it spawned), else the study-wide default. None if nothing is set."""
+    seen = set()
+    while slug and slug in exps and slug not in seen:
+        seen.add(slug)
+        m = exps[slug]
+        if m.get("metric"):
+            return m["metric"]
+        slug = m.get("parent_slug")
+    return cfg.get("headline_metric")
+
+
 def cmd_tree(args):
     root = repo_root()
     cfg = load_config(root)
@@ -1060,9 +1115,9 @@ def cmd_tree(args):
         tag = ""
         if run:
             metric = ""
-            if run.get("metrics"):
-                k = sorted(run["metrics"])[0]
-                metric = "  %s=%.4g" % (k, run["metrics"][k]["last"])
+            pick = _pick_metric(run.get("metrics"), _headline_pattern(cfg, exps, slug))
+            if pick:
+                metric = "  %s=%.4g" % (pick[0], pick[1]["last"])
             tag = "  [%s%s]" % (run["status"], metric)
         elbow = "└─ " if last else "├─ "
         print("%s%s%s%s" % (prefix, elbow, m["title"], tag))
@@ -1081,13 +1136,13 @@ def cmd_tree(args):
 
 def cmd_runs(args):
     root = repo_root()
+    cfg = load_config(root)
+    exps = load_experiments(root)
     _reconcile(root)
     rows = []
     for m in load_runs(root):
-        metric = ""
-        if m.get("metrics"):
-            k = sorted(m["metrics"])[0]
-            metric = "%s=%.4g" % (k, m["metrics"][k]["last"])
+        pick = _pick_metric(m.get("metrics"), _headline_pattern(cfg, exps, m.get("slug")))
+        metric = "%s=%.4g" % (pick[0], pick[1]["last"]) if pick else ""
         # Surface why a run ended the way it did: a reason (TIMEOUT/OOM/...) when
         # set, else the live SLURM state or job handle.
         info = m.get("reason") or ""
@@ -1209,18 +1264,60 @@ def cmd_desc(args):
         print(m.get("description") or "")
 
 
+def cmd_metric(args):
+    """View/set the *headline* metric -- the one number `rx tree`/`rx runs`
+    shows per node. No slug => the study-wide default; a slug => an override for
+    that experiment (and, by inheritance, the round it spawns)."""
+    root = repo_root()
+    cfg = load_config(root)
+    if not args.slug:
+        if args.clear:
+            cfg.pop("headline_metric", None)
+            save_json(config_path(root), cfg)
+            print("study headline metric cleared")
+        elif args.set is not None:
+            cfg["headline_metric"] = args.set
+            save_json(config_path(root), cfg)
+            print("study headline metric set to '%s'" % args.set)
+        else:
+            print(cfg.get("headline_metric") or "(unset -- falls back to a summary-ish metric)")
+        return
+    exps = load_experiments(root)
+    slug = args.slug if args.slug in exps else slugify(args.slug)
+    if slug not in exps:
+        die("no experiment '%s'" % args.slug)
+    path = exp_meta_path(root, slug)
+    m = load_json(path)
+    if args.clear:
+        m.pop("metric", None)
+        save_json(path, m)
+        inherited = _headline_pattern(cfg, load_experiments(root), slug)
+        print("headline metric cleared for %s (now inherits: %s)" % (slug, inherited or "(none)"))
+    elif args.set is not None:
+        m["metric"] = args.set
+        save_json(path, m)
+        print("headline metric for %s set to '%s'" % (slug, args.set))
+    else:
+        own = m.get("metric")
+        resolved = _headline_pattern(cfg, exps, slug)
+        if own:
+            print(own)
+        else:
+            print("%s  (inherited)" % resolved if resolved else "(unset)")
+
+
 def cmd_query(args):
     import sqlite3
     root = repo_root()
     db = sqlite3.connect(":memory:")
-    db.execute("create table experiments(slug,title,parent_slug,branch,parent_branch,description,created)")
+    db.execute("create table experiments(slug,title,parent_slug,branch,parent_branch,description,metric,created)")
     db.execute("create table runs(run_id,slug,branch,commit_sha,status,started,ended,"
                "exit_code,dirty,launcher,job_id,slurm_state,reason)")
     db.execute("create table metrics(run_id,branch,tag,n,min,max,first,last,last_step)")
     for m in load_experiments(root).values():
-        db.execute("insert into experiments values(?,?,?,?,?,?,?)",
+        db.execute("insert into experiments values(?,?,?,?,?,?,?,?)",
                    (m["slug"], m["title"], m.get("parent_slug"), m["branch"],
-                    m.get("parent_branch"), m.get("description"), m.get("created")))
+                    m.get("parent_branch"), m.get("description"), m.get("metric"), m.get("created")))
     for m in load_runs(root):
         db.execute("insert into runs values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (m["run_id"], m.get("slug"), m["branch"], m["commit"], m["status"],
@@ -1254,6 +1351,8 @@ def main():
     s.add_argument("--wandb-entity", help="wandb entity (team/user); default: your wandb default")
     s.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online",
                    help="wandb logging mode (default: online; offline logs locally, sync later)")
+    s.add_argument("--metric", metavar="KEY",
+                   help="study-wide headline metric for `rx tree`/`rx runs` (exact key, glob, or substring)")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_init)
 
@@ -1270,6 +1369,8 @@ def main():
     s.add_argument("title")
     s.add_argument("--parent", help="parent slug/branch (default: baseline)")
     s.add_argument("--desc", help="the concrete change / hypothesis")
+    s.add_argument("--metric", metavar="KEY",
+                   help="headline metric for this node's tree/runs display (overrides the inherited/study default)")
     s.set_defaults(fn=cmd_new)
 
     s = sub.add_parser("run", help="run the fixed command on a branch (local subprocess or SLURM job)")
@@ -1318,6 +1419,12 @@ def main():
     s = sub.add_parser("metrics", help="print scalar metric summaries for a run")
     s.add_argument("ref")
     s.set_defaults(fn=cmd_metrics)
+
+    s = sub.add_parser("metric", help="view/set the headline metric shown per node in `rx tree`/`rx runs`")
+    s.add_argument("slug", nargs="?", help="experiment slug to override; omit for the study-wide default")
+    s.add_argument("--set", metavar="KEY", help="metric to display: exact key, glob (eval/*), or substring (avg)")
+    s.add_argument("--clear", action="store_true", help="remove the setting (fall back to inherited/default)")
+    s.set_defaults(fn=cmd_metric)
 
     s = sub.add_parser("desc", help="view/set an experiment's notes")
     s.add_argument("slug")

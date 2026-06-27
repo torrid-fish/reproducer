@@ -252,10 +252,10 @@ rx query "select branch, last from metrics where tag='loss' order by last"
 ## Command reference
 | Command | What it does |
 |---|---|
-| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--wandb-project <p>] [--wandb-entity <e>] [--wandb-mode online\|offline\|disabled] [--baseline <b>]` | Create `.rx/`, record the fixed run command + wandb settings, and vendor `rx_wandb.py` into the repo root (commit it). `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`. Git-ignores `.rx/`, `artifacts/`, `.venv/`, `wandb/`. |
+| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--wandb-project <p>] [--wandb-entity <e>] [--wandb-mode online\|offline\|disabled] [--metric <key>] [--baseline <b>]` | Create `.rx/`, record the fixed run command + wandb settings, and vendor `rx_wandb.py` into the repo root (commit it). `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`; `--metric` sets the study-wide headline metric shown per node (see `rx metric`). Git-ignores `.rx/`, `artifacts/`, `.venv/`, `wandb/`. |
 | `rx paper <arxiv-id\|url> [--force]` | Download the paper's arXiv LaTeX **source** into git-ignored `paper/<arxiv-id>/source/` (+ `manifest.json`). Read settings/hyperparameters from there, never from memory; combine with your search skill to locate the id / for non-arXiv papers (drop those into `paper/<name>/`). |
 | `rx cmd [--set "<c>"]` | View or set the run command. |
-| `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"]` | Create child branch `exp/<slug>` off a parent. |
+| `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"] [--metric <key>]` | Create child branch `exp/<slug>` off a parent. `--metric` sets the headline metric this node (and its descendants) display in the tree, overriding the inherited/study default. |
 | `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, wandb metrics (mirrored locally). |
 | `rx wait [<branch>] [--timeout <s>]` | Block on one branch's run, or (no arg) the next completion in the project. |
 | `rx tree` / `rx runs` | Print the experiment tree / the run table. |
@@ -263,6 +263,7 @@ rx query "select branch, last from metrics where tag='loss' order by last"
 | `rx logs <ref> [--head] [--bytes N]` | Read a run's terminal log. |
 | `rx eval <ref>` / `rx artifact <ref> [key]` | Read `EVAL.md` / list-or-read artifacts. |
 | `rx metrics <ref>` | Scalar metric summaries for a run (from the local wandb mirror). |
+| `rx metric [<slug>] [--set <key> \| --clear]` | View/set the **headline metric** — the single number `rx tree`/`rx runs` shows per node. No slug = study-wide default; a slug = override for that experiment, inherited by the round it spawns. `<key>` is an exact metric key, a glob (`eval/*`), or a substring (`avg`); with none set, rx falls back to a summary-ish metric (`…/avg`, `accuracy`, …) instead of blind alphabetical order. |
 | `rx desc <slug> [--set <t> \| --stdin]` | View/set an experiment's notes. |
 | `rx query "<sql>"` | Read-only SQL over `experiments`, `runs`, `metrics`. |
 

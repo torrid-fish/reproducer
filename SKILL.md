@@ -61,9 +61,13 @@ rx run                                 # run the baseline first → a control EV
 comparable: one **project** per study (the repo), each run **named** by its
 run_id, **grouped** with its round's siblings, **tagged** by slug/round/launcher,
 and carrying a **config** block (branch, parent, commit, command). It's all wired
-through `WANDB_*` env vars, so experiment code just calls `wandb.init()` (or the
-bundled `rx_wandb` wrapper) — see step 5. Add `wandb` to each branch's deps so
-runs can import it (`uv add wandb` with `--uv`).
+through `WANDB_*` env vars. `rx init` also **vendors `rx_wandb.py` into the repo
+root** — the canonical logging interface; commit it on the baseline so every
+branch can `import rx_wandb` (see step 5). Add `wandb` to each branch's deps so
+runs can import it (`uv add wandb` with `--uv`):
+```sh
+git add rx_wandb.py && git commit -m "vendor rx_wandb logger"
+```
 
 ### Environments — per-node, never a stale shared `.venv`
 With `--uv`, each run is built and executed in its **own isolated git worktree**,
@@ -167,22 +171,25 @@ its parent (the "forgot to commit" guard); pass `--force` to run it deliberately
 
 ### 5. Make runs emit evidence
 While editing a node, have the code write inspectable evidence — not just a log:
-- **scalars** to wandb. The standard setup is already wired through the env, so
-  the code is vanilla wandb:
+- **scalars** via `rx_wandb` — the canonical logging interface, vendored into
+  the repo by `rx init` and already wired through the env:
   ```python
-  import rx_wandb                                   # bundled wrapper; on PYTHONPATH
+  import rx_wandb                                   # the vendored project file
   rx_wandb.init(config={"lr": lr})                  # → wandb.init(), auto-configured
   rx_wandb.log({"loss": loss, "acc": acc}, step=s)  # → wandb.log() + local mirror
   rx_wandb.finish()
   ```
-  Plain `import wandb; wandb.init(); wandb.log(...)` works too — rx exports the
-  `WANDB_*` env wandb reads natively. The `rx_wandb` wrapper additionally mirrors
-  each scalar to `.rx/runs/<id>/wandb/rx_scalars.jsonl` so `rx metrics` / `rx
-  query` work offline; with plain `wandb` you still get last-value summaries
-  locally, and full history/charts in the wandb UI.
+  `rx_wandb` is a **complete front door to wandb**: `init`/`log`/`finish` add the
+  local mirror, and every other attribute forwards to `wandb` — so
+  `rx_wandb.Image(...)`, `rx_wandb.define_metric(...)`, `rx_wandb.log_artifact(...)`,
+  `rx_wandb.watch(model)`, `rx_wandb.run`, `rx_wandb.config`, … all work; you
+  never need a separate `import wandb`. The local mirror
+  (`.rx/runs/<id>/wandb/rx_scalars.jsonl`) is what makes `rx metrics` / `rx query`
+  work offline; full history/charts live in the wandb UI.
 - **artifacts** (an `EVAL.md`, per-sample breakdowns, rollouts, CSVs) written to
   `$RX_ARTIFACTS_DIR`. They're archived per-run and read back with `rx eval` /
-  `rx artifact`. `rx` puts `rx_wandb` on `PYTHONPATH`, so `import rx_wandb` just works.
+  `rx artifact`. `import rx_wandb` resolves to the vendored repo copy (rx also
+  keeps the install copy on `PYTHONPATH` as a fallback).
 
 ### 6. Launch and drive a per-completion loop
 ```sh
@@ -217,7 +224,7 @@ rx query "select branch, last from metrics where tag='loss' order by last"
 ## Command reference
 | Command | What it does |
 |---|---|
-| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--wandb-project <p>] [--wandb-entity <e>] [--wandb-mode online\|offline\|disabled] [--baseline <b>]` | Create `.rx/`, record the fixed run command + wandb settings; `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`. Git-ignores `.rx/`, `artifacts/`, `.venv/`, `wandb/`. |
+| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--wandb-project <p>] [--wandb-entity <e>] [--wandb-mode online\|offline\|disabled] [--baseline <b>]` | Create `.rx/`, record the fixed run command + wandb settings, and vendor `rx_wandb.py` into the repo root (commit it). `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`. Git-ignores `.rx/`, `artifacts/`, `.venv/`, `wandb/`. |
 | `rx cmd [--set "<c>"]` | View or set the run command. |
 | `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"]` | Create child branch `exp/<slug>` off a parent. |
 | `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, wandb metrics (mirrored locally). |

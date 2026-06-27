@@ -2,7 +2,9 @@
 
 Two audiences share this one module, with a clean dependency split:
 
-  * EXPERIMENT CODE logs metrics the standard wandb way. rx wires the whole
+  * EXPERIMENT CODE logs metrics through THIS module -- the canonical rx logging
+    interface. `rx init` vendors rx_wandb.py into the repo, so `import rx_wandb`
+    is always available and travels with the branch. rx wires the whole
     experiment-management setup through the environment (project / run name /
     group / tags / config), so inside a run you just:
 
@@ -11,16 +13,20 @@ Two audiences share this one module, with a clean dependency split:
         rx_wandb.log({"loss": loss}, step=step)   # -> wandb.log() + local mirror
         rx_wandb.finish()
 
-    Plain `import wandb; wandb.init()` works too -- rx exports the WANDB_* env
-    vars wandb reads natively, so a vanilla run still lands in the right
-    project/run/group with the right tags and config. The rx_wandb wrapper adds
-    one thing on top: it mirrors every scalar to a small local JSONL so rx's
-    offline commands keep working without a round-trip to the wandb server.
+    rx_wandb is a COMPLETE front door to wandb: init/log/finish are wrapped to
+    add the local mirror, and every other attribute falls through to wandb (see
+    __getattr__ at the bottom) -- so rx_wandb.Image, rx_wandb.define_metric,
+    rx_wandb.Artifact, rx_wandb.watch, rx_wandb.run, rx_wandb.config, ... all
+    work. You never need a separate `import wandb`. (Plain `import wandb` still
+    works too -- rx sets the WANDB_* env wandb reads natively -- but only the
+    rx_wandb wrapper writes the local mirror.)
 
   * THE rx CLI reads those metrics back with NO dependency on wandb (it runs
     outside the run's venv, stdlib-only): `summarize()` / `read_dir()` parse the
     local mirror, falling back to wandb's own `wandb-summary.json` when a run
-    used plain `wandb.log` instead of the wrapper.
+    logged with plain `wandb.log` instead of the wrapper. (The CLI only ever
+    touches the stdlib-only functions, so it never trips __getattr__ into
+    importing wandb.)
 
 The local mirror (`rx_scalars.jsonl`, one JSON record per `log` call) is the
 analog of the old TensorBoard event file: it is what makes `rx metrics`,
@@ -104,15 +110,26 @@ def log(data, step=None, **kwargs):
     _mirror(data, step)
 
 
+def _flatten(data, prefix=""):
+    """Flatten to {tag: float}, mirroring wandb's `parent/child` key flattening
+    and dropping anything non-numeric (images, tables, histograms, ...)."""
+    out = {}
+    for k, v in (data or {}).items():
+        key = "%s/%s" % (prefix, k) if prefix else str(k)
+        if isinstance(v, dict):
+            out.update(_flatten(v, key))
+            continue
+        try:
+            out[key] = float(v)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def _mirror(data, step):
     if _sidecar is None:
         return
-    scalars = {}
-    for k, v in (data or {}).items():
-        try:
-            scalars[k] = float(v)
-        except (TypeError, ValueError):
-            continue  # skip non-scalar payloads (images, tables, histograms, ...)
+    scalars = _flatten(data)
     if not scalars:
         return
     rec = {"step": int(step), "t": time.time(), "metrics": scalars}
@@ -227,3 +244,26 @@ def summarize(wandb_dir):
             "last_step": points[-1][0],
         }
     return summary
+
+
+# --- complete-front-door forwarding ----------------------------------------
+
+def __getattr__(name):
+    """Forward any attribute not defined above to wandb, so `import rx_wandb`
+    is a drop-in superset of `import wandb`: rx_wandb.Image, rx_wandb.Artifact,
+    rx_wandb.define_metric, rx_wandb.watch, rx_wandb.alert, rx_wandb.run,
+    rx_wandb.config, ... all resolve to the real wandb. Only init/log/finish are
+    overridden (to add the local mirror). wandb is imported lazily here, so the
+    stdlib-only rx CLI -- which only calls the read-side functions -- never
+    triggers this path. (PEP 562 module __getattr__; Python 3.7+.)"""
+    if name.startswith("__") and name.endswith("__"):
+        raise AttributeError(name)  # don't intercept dunders / import machinery
+    try:
+        import wandb
+    except ImportError as e:
+        raise AttributeError(
+            "rx_wandb.%s forwards to the `wandb` package, which is not installed "
+            "in this env. Add it to the branch's dependencies (e.g. `uv add "
+            "wandb`)." % name
+        ) from e
+    return getattr(wandb, name)

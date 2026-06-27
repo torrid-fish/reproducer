@@ -197,6 +197,21 @@ def fmt_table(rows, headers):
 # commit, command). All of it is handed to the run through WANDB_* env vars,
 # which wandb reads natively -- so the experiment code just calls wandb.init().
 
+def _vendor_logger(root):
+    """Copy the canonical logger (rx_wandb.py) into the repo root so experiment
+    code can `import rx_wandb` as a normal project file. Returns the dest path,
+    or None if src==dest (running inside rx's own repo). Runs still work even if
+    it isn't committed yet -- rx also puts the install copy on PYTHONPATH and
+    stages it for SLURM -- but committing it makes the codebase's copy the one
+    that travels with every branch and is authoritative in the worktree."""
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rx_wandb.py")
+    dst = os.path.join(root, "rx_wandb.py")
+    if os.path.abspath(src) == os.path.abspath(dst):
+        return None  # don't copy a file onto itself (rx's own repo)
+    shutil.copy(src, dst)
+    return dst
+
+
 def _project_name(root, cfg):
     return cfg.get("wandb_project") or os.path.basename(root.rstrip("/")) or "rx"
 
@@ -281,6 +296,9 @@ def cmd_init(args):
     save_json(config_path(root), cfg)
     os.makedirs(os.path.join(rxd, "experiments"), exist_ok=True)
     os.makedirs(os.path.join(rxd, "runs"), exist_ok=True)
+    # Vendor the canonical logging interface INTO the repo, so `import rx_wandb`
+    # is part of the codebase and travels with every branch/worktree.
+    vendored = _vendor_logger(root)
     # Keep rx metadata, per-run artifacts and venvs OUT of experiment diffs.
     gi = os.path.join(root, ".gitignore")
     existing = ""
@@ -301,6 +319,9 @@ def cmd_init(args):
     print("  wandb project   : %s  (mode: %s%s)" %
           (cfg["wandb_project"], cfg["wandb_mode"],
            ", entity %s" % cfg["wandb_entity"] if cfg["wandb_entity"] else ""))
+    if vendored:
+        print("  logger          : rx_wandb.py written to repo root")
+        print("                    -> log via `import rx_wandb` and COMMIT it on the baseline")
     print("  gitignored      : .rx/  artifacts/  .venv/  wandb/")
     if launcher == "slurm":
         tmpl_path = os.path.join(root, cfg["slurm_template"])

@@ -55,6 +55,7 @@ mkdir demo && cp rx/examples/quadratic/* demo/ && cd demo
 git init -q && git add -A && git commit -qm "baseline: quadratic seed"
 
 rx init --cmd "bash run.sh" --wandb-mode offline   # offline = log locally, no login needed
+git add rx_wandb.py && git commit -qm "vendor rx_wandb logger"   # rx init wrote it into the repo
 rx run                          # baseline control run
 
 rx new "LR 0.5" --parent main --desc "lr=0.5 in config.json"
@@ -114,22 +115,26 @@ signal) if it can't. See `examples/quadratic/slurm/job.sbatch` for a reference
 template and `SKILL.md` for the full workflow.
 
 ## Logging metrics from your experiment code
-`rx` wires the whole wandb experiment-management setup through the environment
-(`WANDB_PROJECT`/`WANDB_NAME`/`WANDB_RUN_GROUP`/`WANDB_TAGS`/`WANDB_DIR`/…) and
-puts `rx_wandb` on `PYTHONPATH`, so the code is plain wandb:
+`rx init` vendors **`rx_wandb.py`** into the repo root — the canonical logging
+interface — and wires the whole wandb experiment-management setup through the
+environment (`WANDB_PROJECT`/`WANDB_NAME`/`WANDB_RUN_GROUP`/`WANDB_TAGS`/`WANDB_DIR`/…).
+Commit `rx_wandb.py` so every branch can import it; then:
 ```python
 import rx_wandb
 rx_wandb.init(config={"lr": lr})                 # → wandb.init(), auto-configured
 rx_wandb.log({"loss": loss, "acc": acc}, step=s) # → wandb.log() + local mirror
 rx_wandb.finish()
 ```
-`rx_wandb` is a thin wrapper over `wandb` that also mirrors each scalar to
-`.rx/runs/<id>/wandb/rx_scalars.jsonl`, so `rx metrics` / `rx query` work offline.
-Plain `import wandb; wandb.init(); wandb.log(...)` works too — the same env wires
-it up; rx then reads back last-value summaries from wandb's own
-`wandb-summary.json`, with full history/charts in the wandb UI. Write an `EVAL.md`
-(and any breakdowns/rollouts) to `os.environ["RX_ARTIFACTS_DIR"]` to read back
-with `rx eval` / `rx artifact`.
+`rx_wandb` is a **complete front door to wandb**: `init`/`log`/`finish` add a
+local scalar mirror (`.rx/runs/<id>/wandb/rx_scalars.jsonl`, so `rx metrics` /
+`rx query` work offline), and every other attribute forwards to `wandb` — so
+`rx_wandb.Image(...)`, `rx_wandb.define_metric(...)`, `rx_wandb.log_artifact(...)`,
+`rx_wandb.watch(model)`, `rx_wandb.run`, `rx_wandb.config`, … all work without a
+separate `import wandb`. (Plain `import wandb` still works — the same env wires it
+up — but only the wrapper writes the mirror; rx then falls back to wandb's own
+`wandb-summary.json` for last-value summaries.) Full history/charts live in the
+wandb UI. Write an `EVAL.md` (and any breakdowns/rollouts) to
+`os.environ["RX_ARTIFACTS_DIR"]` to read back with `rx eval` / `rx artifact`.
 
 ## What's intentionally omitted vs orx
 - **Cloud compute / provisioning** — runs are local or on your own SLURM cluster;

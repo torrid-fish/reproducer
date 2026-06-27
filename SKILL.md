@@ -41,10 +41,37 @@ round-trip. All rx state lives in `.rx/` at the repo root (git-ignored). Run
 
 ## The reproduction workflow
 
-### 0. Seed the baseline from real code — don't reimplement
+### 0a. Fetch the paper first — `paper/` is the source of truth for settings
+Before seeding or forming a single hypothesis, pull the paper onto disk so its
+exact settings are something you *read*, not something you remember:
+```sh
+rx paper 2310.06825                 # an arXiv id, or any arxiv.org URL
+#   -> paper/2310.06825/source/        the LaTeX source (.tex hyperparameter tables)
+#      paper/2310.06825/manifest.json  arxiv id, title, abs url, sha, file list
+```
+Each paper gets its **own subfolder under `paper/`**, named by its arXiv id (so a
+repro that leans on several papers keeps them side by side). `rx paper` downloads
+the **arXiv LaTeX source** — text, ideal for `grep` — into the git-ignored
+`paper/` folder. It handles **arXiv only**; to *find* the right paper, or to get
+a non-arXiv one, **combine your search skill (`deep-research`/web) with
+`rx paper`**: search to locate the arXiv id, then `rx paper <id>` fetches it. For
+a PDF-only or non-arXiv paper, drop a readable copy into `paper/<paper-name>/` by
+hand (use a short kebab-case name as the folder).
+
+**The rule — read settings from `paper/`, never from memory.** Whenever you need
+a hyperparameter, architecture detail, dataset, or eval protocol — LR, batch
+size, #layers, warmup, optimizer, schedule, metric definition, anything — grep
+it out of the paper's `source/` (e.g. `grep -rin warmup paper/*/source`) and
+trace where you found it in the node's `--desc`. A value typed from memory is a
+*different experiment*; reading from `paper/` is what keeps the reproduction
+faithful. `paper/` is git-ignored (local reference), so just re-run `rx paper` in
+a fresh checkout when you need it again.
+
+### 0b. Seed the baseline from real code — don't reimplement
 For a paper or known method, **start from the authors' (or a strong community)
 repo**, not code typed from memory — it is faster, more faithful, and a far
-better control. `git clone` it, make it the initial commit on the baseline
+better control. The paper now in `paper/` usually links the official code in its
+intro/repro section. `git clone` it, make it the initial commit on the baseline
 branch, then set the run command. Only seed by hand if a genuine search turns up
 no usable implementation.
 
@@ -148,7 +175,8 @@ Branch a child and **shrink to the smallest config that still shows the paper's
 claim** — fewer steps, smaller model/data, shorter schedule — by editing config
 on the child. Keep the full baseline untouched as the reference. Pick the
 smallest setup whose headline metric still moves in the claimed direction; note
-what you cut in the child's `--desc`.
+what you cut in the child's `--desc`. The full config you shrink *from* — and the
+target numbers you check against — come from `paper/`, not memory.
 
 ### 3. Form one round of hypotheses
 The co-equal options of a **single** decision (which LR? which schedule?), each a
@@ -225,6 +253,7 @@ rx query "select branch, last from metrics where tag='loss' order by last"
 | Command | What it does |
 |---|---|
 | `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--wandb-project <p>] [--wandb-entity <e>] [--wandb-mode online\|offline\|disabled] [--baseline <b>]` | Create `.rx/`, record the fixed run command + wandb settings, and vendor `rx_wandb.py` into the repo root (commit it). `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`. Git-ignores `.rx/`, `artifacts/`, `.venv/`, `wandb/`. |
+| `rx paper <arxiv-id\|url> [--force]` | Download the paper's arXiv LaTeX **source** into git-ignored `paper/<arxiv-id>/source/` (+ `manifest.json`). Read settings/hyperparameters from there, never from memory; combine with your search skill to locate the id / for non-arXiv papers (drop those into `paper/<name>/`). |
 | `rx cmd [--set "<c>"]` | View or set the run command. |
 | `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"]` | Create child branch `exp/<slug>` off a parent. |
 | `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, wandb metrics (mirrored locally). |
@@ -244,8 +273,10 @@ from `rx runs`.
 - **`rx` runs the working tree**, not a remote tip — but commit before running so
   the run's `commit` field and the `git diff parent...commit` recipe are
   meaningful. A dirty tree is recorded as `dirty: true`.
-- `.rx/`, `artifacts/`, `.venv/` and `wandb/` are git-ignored, so experiment-branch
-  diffs show **only the real code change** — the diff is the hypothesis.
+- `.rx/`, `artifacts/`, `.venv/`, `wandb/` and `paper/` are git-ignored, so
+  experiment-branch diffs show **only the real code change** — the diff is the
+  hypothesis. `paper/` (fetched by `rx paper`) is local reference material, not
+  code that affects a run.
 - **Each run = one wandb run** in the project, named by run_id, grouped by round,
   tagged by slug/round/launcher, with branch/parent/commit/command in its config.
   Re-running a branch makes a new run_id (and a new wandb run), so history is kept.

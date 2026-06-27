@@ -114,6 +114,27 @@ generated script preflights this and fails with a clear message (not an opaque
 signal) if it can't. See `examples/quadratic/slurm/job.sbatch` for a reference
 template and `SKILL.md` for the full workflow.
 
+## Fetching the paper (`rx paper`) — settings come from disk, not memory
+`rx paper <arxiv-id|url>` downloads a paper's **arXiv LaTeX source** into a
+git-ignored `paper/` folder, so the exact hyperparameters, architecture, and
+eval protocol are text you can `grep` rather than facts you half-remember.
+```sh
+rx paper 1706.03762                       # an id, or any arxiv.org URL
+#   -> paper/1706.03762/source/        the .tex (tables/config live here)
+#      paper/1706.03762/manifest.json  arxiv id, title, abs url, sha256, file list
+grep -rinE "learning rate|warmup|dropout|optimizer" paper/*/source/*.tex
+```
+Each paper lands in its **own `paper/<arxiv-id>/` subfolder**, so a repro that
+draws on several papers keeps them side by side. It's source-only and arXiv-only
+by design: the LaTeX is the most faithful record of the numbers, and *finding*
+the paper is the job of your search skill — **combine `deep-research`/the web
+with `rx paper`** (search to get the arXiv id, then fetch). PDF-only or non-arXiv
+papers: drop a readable copy into `paper/<paper-name>/` by hand. `paper/` is local
+reference (git-ignored), so re-run `rx paper` in a fresh checkout when you need
+it. The governing rule, encoded in `SKILL.md`: **read any setting out of
+`paper/`; never reconstruct it from memory** — a config typed from memory is a
+different experiment.
+
 ## Logging metrics from your experiment code
 `rx init` vendors **`rx_wandb.py`** into the repo root — the canonical logging
 interface — and wires the whole wandb experiment-management setup through the
@@ -139,8 +160,11 @@ wandb UI. Write an `EVAL.md` (and any breakdowns/rollouts) to
 ## What's intentionally omitted vs orx
 - **Cloud compute / provisioning** — runs are local or on your own SLURM cluster;
   there's no managed cloud backend.
-- **Literature search (`orx lit`/`paper`)** — use the `deep-research` skill or a
-  browser; not part of the local loop.
+- **Literature *search*** — finding the right paper isn't built in; **combine
+  your search skill (`deep-research`/browser) with `rx paper`**: search to locate
+  the arXiv id, then `rx paper <id>` fetches its LaTeX **source** into the
+  git-ignored `paper/` folder so settings are read from disk, not memory (arXiv
+  only — drop non-arXiv papers into `paper/` by hand). See below.
 - **Report upload** — write a local `report.md`; there's no board to publish to.
 - Experiment **tracking is W&B** (like orx); only the *compute* is local. Use
   `--wandb-mode offline` (then `wandb sync`) if you want to stay fully local.

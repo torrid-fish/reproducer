@@ -19,7 +19,9 @@ each run into the right project/group/tags automatically.
 """
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,7 +29,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rx_wandb  # noqa: E402
@@ -111,6 +115,22 @@ def save_json(path, obj):
     with open(tmp, "w") as f:
         json.dump(obj, f, indent=2)
     os.replace(tmp, path)
+
+
+def ensure_gitignore(root, entries):
+    """Append any missing entries to the repo's .gitignore. Returns those added."""
+    gi = os.path.join(root, ".gitignore")
+    existing = ""
+    if os.path.exists(gi):
+        with open(gi) as f:
+            existing = f.read()
+    add = [p for p in entries if p not in existing.split()]
+    if add:
+        with open(gi, "a") as f:
+            if existing and not existing.endswith("\n"):
+                f.write("\n")
+            f.write("\n".join(add) + "\n")
+    return add
 
 
 def config_path(root):
@@ -299,18 +319,10 @@ def cmd_init(args):
     # Vendor the canonical logging interface INTO the repo, so `import rx_wandb`
     # is part of the codebase and travels with every branch/worktree.
     vendored = _vendor_logger(root)
-    # Keep rx metadata, per-run artifacts and venvs OUT of experiment diffs.
-    gi = os.path.join(root, ".gitignore")
-    existing = ""
-    if os.path.exists(gi):
-        with open(gi) as f:
-            existing = f.read()
-    add = [p for p in (".rx/", "artifacts/", ".venv/", "wandb/") if p not in existing.split()]
-    if add:
-        with open(gi, "a") as f:
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write("\n".join(add) + "\n")
+    # Keep rx metadata, per-run artifacts, venvs and fetched papers OUT of
+    # experiment diffs. `paper/` is local reference material (`rx paper`), not
+    # code that affects a run.
+    ensure_gitignore(root, (".rx/", "artifacts/", ".venv/", "wandb/", "paper/"))
     print("Initialized rx in %s" % rxd)
     print("  baseline branch : %s" % baseline)
     print("  run command     : %s" % (args.cmd or "(unset -- run `rx cmd --set \"<command>\"`)"))
@@ -322,7 +334,7 @@ def cmd_init(args):
     if vendored:
         print("  logger          : rx_wandb.py written to repo root")
         print("                    -> log via `import rx_wandb` and COMMIT it on the baseline")
-    print("  gitignored      : .rx/  artifacts/  .venv/  wandb/")
+    print("  gitignored      : .rx/  artifacts/  .venv/  wandb/  paper/")
     if launcher == "slurm":
         tmpl_path = os.path.join(root, cfg["slurm_template"])
         if os.path.exists(tmpl_path):
@@ -353,6 +365,126 @@ def cmd_cmd(args):
         print("run command set: %s" % args.set)
     else:
         print(cfg.get("run_command") or "(unset)")
+
+
+_ARXIV_NEW = re.compile(r"^\d{4}\.\d{4,5}(v\d+)?$")
+_ARXIV_OLD = re.compile(r"^[a-z][a-z-]*(\.[A-Z]{2})?/\d{7}(v\d+)?$")
+
+
+def _normalize_arxiv_id(ref):
+    """Pull a bare arXiv id out of an id or any arxiv.org URL; None if it isn't one."""
+    ref = ref.strip()
+    m = re.search(r"arxiv\.org/(?:abs|pdf|html|e-print|format|src)/([^?#\s]+)", ref)
+    if m:
+        ref = m.group(1)
+    ref = re.sub(r"\.pdf$", "", ref, flags=re.I).strip("/")
+    if _ARXIV_NEW.match(ref) or _ARXIV_OLD.match(ref):
+        return ref
+    return None
+
+
+def _http_get(url):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "rx (local experiment runner; +https://arxiv.org)"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def _arxiv_title(arxiv_id):
+    """Best-effort title from the arXiv Atom API; None on any failure."""
+    try:
+        base = re.sub(r"v\d+$", "", arxiv_id)
+        xml = _http_get("http://export.arxiv.org/api/query?id_list=%s" % base).decode("utf-8", "replace")
+        m = re.search(r"<entry>.*?<title>(.*?)</title>", xml, re.S)
+        return re.sub(r"\s+", " ", m.group(1)).strip() if m else None
+    except Exception:
+        return None
+
+
+def _extract_tar(data, dest):
+    """Extract a tar (any compression) from bytes into dest, guarding against
+    path traversal. Returns the list of extracted file paths (relative)."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
+        root = os.path.realpath(dest)
+        for m in tf.getmembers():
+            target = os.path.realpath(os.path.join(dest, m.name))
+            if target != root and not target.startswith(root + os.sep):
+                die("refusing to extract unsafe path from tarball: %s" % m.name)
+        try:
+            tf.extractall(dest, filter="data")   # py3.12+: also strips bad perms/links
+        except TypeError:
+            tf.extractall(dest)
+        return [m.name for m in tf.getmembers() if m.isfile()]
+
+
+def cmd_paper(args):
+    root = repo_root()
+    arxiv_id = _normalize_arxiv_id(args.ref)
+    if not arxiv_id:
+        die("could not read an arXiv id from %r.\n"
+            "    Pass an id (e.g. 2310.06825) or an arxiv.org URL. For a non-arXiv\n"
+            "    paper, use your search skill to find its arXiv version, or drop the\n"
+            "    source/notes into paper/ by hand." % args.ref)
+    slug = arxiv_id.replace("/", "_")            # old-style ids contain a slash
+    paper_dir = os.path.join(root, "paper", slug)
+    src_dir = os.path.join(paper_dir, "source")
+    if os.path.isdir(src_dir) and os.listdir(src_dir) and not args.force:
+        die("paper/%s/source/ is already populated -- use --force to re-fetch (overwrites it)" % slug)
+    # Keep paper/ out of experiment diffs even on repos initialized before
+    # `rx paper` existed.
+    ensure_gitignore(root, ("paper/",))
+
+    url = "https://arxiv.org/e-print/%s" % arxiv_id
+    print("Fetching arXiv source: %s" % url)
+    try:
+        data = _http_get(url)
+    except Exception as e:
+        die("download failed: %s" % e)
+    if data[:5] == b"%PDF-":
+        die("arXiv has no LaTeX source for %s (PDF-only submission).\n"
+            "    `rx paper` fetches source only -- read the PDF via your search skill,\n"
+            "    or drop a readable copy into paper/ by hand." % arxiv_id)
+
+    if os.path.isdir(src_dir):
+        shutil.rmtree(src_dir)
+    os.makedirs(src_dir, exist_ok=True)
+    try:
+        files = _extract_tar(data, src_dir)
+        kind = "tar"
+    except tarfile.ReadError:
+        # single-file submission: gzip of one .tex (no tar wrapper)
+        try:
+            raw = gzip.decompress(data)
+        except OSError:
+            raw = data
+        with open(os.path.join(src_dir, "main.tex"), "wb") as f:
+            f.write(raw)
+        files, kind = ["main.tex"], "single-file"
+
+    tex = sorted(f for f in files if f.lower().endswith(".tex"))
+    manifest = {
+        "arxiv_id": arxiv_id,
+        "source_url": url,
+        "abs_url": "https://arxiv.org/abs/%s" % re.sub(r"v\d+$", "", arxiv_id),
+        "title": _arxiv_title(arxiv_id),
+        "fetched": now(),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "archive_kind": kind,
+        "files": sorted(files),
+        "tex_files": tex,
+    }
+    save_json(os.path.join(paper_dir, "manifest.json"), manifest)
+
+    print("  -> paper/%s/source/   (%d files, %d .tex)" % (slug, len(files), len(tex)))
+    if manifest["title"]:
+        print("  title           : %s" % manifest["title"])
+    if tex:
+        head = ", ".join(tex[:6]) + (" ..." if len(tex) > 6 else "")
+        print("  .tex files      : %s" % head)
+    print("  manifest        : paper/%s/manifest.json" % slug)
+    print("  gitignored      : paper/  (local reference -- not committed)")
+    print("  NOTE: read settings/hyperparameters/architecture/eval-protocol FROM")
+    print("        paper/%s/source/ (grep the .tex) -- never from memory." % slug)
 
 
 def cmd_new(args):
@@ -1124,6 +1256,11 @@ def main():
                    help="wandb logging mode (default: online; offline logs locally, sync later)")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("paper", help="download an arXiv paper's LaTeX source into paper/ (git-ignored reference)")
+    s.add_argument("ref", help="arXiv id (e.g. 2310.06825) or an arxiv.org URL")
+    s.add_argument("--force", action="store_true", help="overwrite an already-populated paper/source/")
+    s.set_defaults(fn=cmd_paper)
 
     s = sub.add_parser("cmd", help="view or set the run command")
     s.add_argument("--set", metavar="COMMAND")

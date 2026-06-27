@@ -4,35 +4,37 @@ A stand-in for a real reproduction. The point is the CONTRACT, not the math:
 
   * hyperparameters live in `config.json` (committed code/config) -- NOT in the
     run command, so each experiment branch varies only this file;
-  * scalars are logged to TensorBoard event files under $RX_TB_DIR;
+  * metrics are logged to Weights & Biases the standard way -- rx has already
+    wired the project / run name / group / tags / config through the env, so the
+    code just calls `rx_wandb.init/log/finish`;
   * a human-readable EVAL.md is written to $RX_ARTIFACTS_DIR.
 
-`rx` sets RX_TB_DIR / RX_ARTIFACTS_DIR and puts rx_tb on PYTHONPATH.
+`rx` sets the WANDB_* / RX_* env and puts rx_wandb on PYTHONPATH. (rx_wandb is a
+thin wrapper over `wandb` that also mirrors scalars locally so `rx metrics` /
+`rx query` work offline; plain `import wandb; wandb.init()` works too.)
 """
 
 import json
 import os
 
-import rx_tb
+import rx_wandb
 
 cfg = json.load(open("config.json"))
 lr, steps, x = cfg["lr"], cfg["steps"], float(cfg["start"])
 
-tb_dir = os.environ.get("RX_TB_DIR", "tb")
 art_dir = os.environ.get("RX_ARTIFACTS_DIR", "artifacts")
 os.makedirs(art_dir, exist_ok=True)
 
-writer = rx_tb.SummaryWriter(tb_dir)
+rx_wandb.init(config={"lr": lr, "steps": steps, "start": cfg["start"]})
 loss = None
 for step in range(steps):
     loss = (x - 3.0) ** 2
     grad = 2.0 * (x - 3.0)
     x -= lr * grad
-    writer.add_scalar("loss", loss, step)
-    writer.add_scalar("x", x, step)
+    rx_wandb.log({"loss": loss, "x": x}, step=step)
     if step % 10 == 0:
         print("step %3d  loss=%.6f  x=%.6f" % (step, loss, x))
-writer.close()
+rx_wandb.finish()
 
 final = (x - 3.0) ** 2
 print("final loss=%.6e  x=%.6f" % (final, x))

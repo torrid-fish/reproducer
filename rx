@@ -7,13 +7,15 @@ A from-scratch, local-first take on the OpenResearch (`orx`) workflow:
     IS the hypothesis;
   * one fixed run command, identical on every node -- only committed
     code/config varies between siblings, so results stay comparable;
-  * runs execute locally; logs, artifacts and TensorBoard-format metrics are
-    captured under `.rx/runs/<id>/`;
+  * runs execute locally; logs, artifacts and metrics are captured under
+    `.rx/runs/<id>/`, with metrics logged to Weights & Biases (and mirrored
+    locally so rx's offline commands keep working);
   * the tree grows downward: fan a round of co-equal options, then descend
     onto the winner.
 
 See SKILL.md for the methodology. Metadata lives in `.rx/` at the repo root
-(git-ignored). `tensorboard --logdir .rx/runs` charts every run.
+(git-ignored). Charts and cross-run comparison live in the wandb UI; rx wires
+each run into the right project/group/tags automatically.
 """
 
 import argparse
@@ -28,7 +30,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import rx_tb  # noqa: E402
+import rx_wandb  # noqa: E402
 
 TERMINAL = {"done", "failed", "cancelled"}
 
@@ -44,9 +46,9 @@ SLURM_TEMPLATE = """\
 #   * it keeps your #SBATCH resource block below (varying it per branch -- more
 #     GPUs, longer time, a different partition -- is a first-class hypothesis,
 #     cardinal rule 2: a resource change is a real branch diff);
-#   * it injects the RX_* contract (RX_RUN_DIR / RX_TB_DIR / RX_ARTIFACTS_DIR),
-#     a `cd` into the run's isolated worktree, the uv env build (with --uv), and
-#     the fixed run command;
+#   * it injects the rx contract (RX_RUN_DIR / RX_ARTIFACTS_DIR + the WANDB_*
+#     env that wires this run into wandb), a `cd` into the run's isolated
+#     worktree, the uv env build (with --uv), and the fixed run command;
 #   * it OWNS --output/--error/--job-name (the log path points into the run dir),
 #     so setting those here has no effect.
 #
@@ -187,6 +189,72 @@ def fmt_table(rows, headers):
         print(line(r))
 
 
+# --- wandb wiring ----------------------------------------------------------
+#
+# rx owns the *experiment-management setup* for wandb: every run goes to one
+# project (the study), is named by its run_id, grouped with the round's siblings,
+# tagged by slug/round/launcher, and carries a config block (branch, parent,
+# commit, command). All of it is handed to the run through WANDB_* env vars,
+# which wandb reads natively -- so the experiment code just calls wandb.init().
+
+def _project_name(root, cfg):
+    return cfg.get("wandb_project") or os.path.basename(root.rstrip("/")) or "rx"
+
+
+def _wandb_meta(root, cfg, meta, exp):
+    """Compute this run's wandb identity: project, run name, group (a round's
+    siblings share one), tags, and the config block recorded with the run."""
+    slug = meta.get("slug") or meta["branch"].replace("exp/", "")
+    parent_slug = exp.get("parent_slug") if exp else None
+    parent_branch = exp.get("parent_branch") if exp else None
+    # A round's siblings share a group = the parent they descend from. Use the
+    # parent slug when the parent is itself an experiment, else the parent branch
+    # (so first-round children of a plain baseline still group together).
+    round_of = parent_slug or parent_branch
+    group = round_of or slug
+    tags = [t for t in (slug,
+                        ("round:" + round_of) if round_of else None,
+                        meta.get("launcher", "local")) if t]
+    return {
+        "project": _project_name(root, cfg),
+        "entity": cfg.get("wandb_entity"),
+        "mode": cfg.get("wandb_mode", "online"),
+        "name": meta["run_id"],
+        "group": group,
+        "tags": tags,
+        "config": {
+            "branch": meta["branch"],
+            "parent": parent_branch,
+            "commit": meta["commit"],
+            "command": meta["command"],
+            "run_id": meta["run_id"],
+            "slug": slug,
+        },
+    }
+
+
+def _wandb_env_pairs(meta, run_dir):
+    """Ordered (KEY, VALUE) env pairs that wire wandb's standard setup from the
+    environment. wandb reads WANDB_* natively, so even a plain wandb.init() lands
+    in the right project/run/group with the right tags; RX_WANDB_* point the
+    wrapper (and rx's reader) at the local scalar mirror + staged config."""
+    w = meta.get("wandb") or {}
+    pairs = [
+        ("WANDB_PROJECT", w.get("project", "rx")),
+        ("WANDB_NAME", w.get("name", meta["run_id"])),
+        ("WANDB_RUN_GROUP", w.get("group", "")),
+        ("WANDB_RUN_ID", meta["run_id"]),
+        ("WANDB_TAGS", ",".join(w.get("tags") or [])),
+        ("WANDB_MODE", w.get("mode", "online")),
+        ("WANDB_DIR", run_dir),  # wandb writes <run_dir>/wandb/...
+        ("RX_WANDB_DIR", os.path.join(run_dir, "wandb")),
+        ("RX_WANDB_CONFIG", os.path.join(run_dir, "wandb_config.json")),
+    ]
+    if w.get("entity"):
+        pairs.append(("WANDB_ENTITY", w["entity"]))
+    return [(k, v) for k, v in pairs if v not in (None, "")]
+
+
 # --- commands --------------------------------------------------------------
 
 def cmd_init(args):
@@ -202,6 +270,10 @@ def cmd_init(args):
         "artifacts_dir": "artifacts",
         "env_manager": "uv" if args.uv else None,
         "launcher": launcher,
+        "tracker": "wandb",
+        "wandb_project": args.wandb_project or os.path.basename(root.rstrip("/")),
+        "wandb_entity": args.wandb_entity,
+        "wandb_mode": args.wandb_mode or "online",
         "created": now(),
     }
     if launcher == "slurm":
@@ -215,7 +287,7 @@ def cmd_init(args):
     if os.path.exists(gi):
         with open(gi) as f:
             existing = f.read()
-    add = [p for p in (".rx/", "artifacts/", ".venv/") if p not in existing.split()]
+    add = [p for p in (".rx/", "artifacts/", ".venv/", "wandb/") if p not in existing.split()]
     if add:
         with open(gi, "a") as f:
             if existing and not existing.endswith("\n"):
@@ -226,7 +298,10 @@ def cmd_init(args):
     print("  run command     : %s" % (args.cmd or "(unset -- run `rx cmd --set \"<command>\"`)"))
     print("  env manager     : %s" % (cfg["env_manager"] or "(none -- runs use the ambient interpreter)"))
     print("  launcher        : %s" % launcher)
-    print("  gitignored      : .rx/  artifacts/  .venv/")
+    print("  wandb project   : %s  (mode: %s%s)" %
+          (cfg["wandb_project"], cfg["wandb_mode"],
+           ", entity %s" % cfg["wandb_entity"] if cfg["wandb_entity"] else ""))
+    print("  gitignored      : .rx/  artifacts/  .venv/  wandb/")
     if launcher == "slurm":
         tmpl_path = os.path.join(root, cfg["slurm_template"])
         if os.path.exists(tmpl_path):
@@ -242,6 +317,10 @@ def cmd_init(args):
         print("        The repo must live on a filesystem the compute nodes can see.")
     if args.uv:
         print("  NOTE: commit pyproject.toml AND uv.lock on every branch so each run's env is reproducible.")
+        print("        Add `wandb` to the deps (`uv add wandb`) so runs can log metrics.")
+    if cfg["wandb_mode"] == "online":
+        print("  NOTE: online mode needs auth -- run `wandb login` once (or set WANDB_API_KEY),")
+        print("        or re-init with `--wandb-mode offline` to log locally only.")
 
 
 def cmd_cmd(args):
@@ -324,7 +403,7 @@ def cmd_run(args):
         run_id = "%s-%s-%d" % (branch.replace("exp/", ""), stamp, n)
         n += 1
     run_dir = os.path.join(runs_root, run_id)
-    os.makedirs(os.path.join(run_dir, "tb"), exist_ok=True)
+    os.makedirs(os.path.join(run_dir, "wandb"), exist_ok=True)
     workdir = os.path.join(rx_dir(root), "worktrees", run_id)
     artifacts_dir = os.path.join(workdir, cfg.get("artifacts_dir", "artifacts"))
     launcher = cfg.get("launcher", "local")
@@ -334,7 +413,11 @@ def cmd_run(args):
         "launcher": launcher, "status": "pending", "created": now(), "started": None,
         "ended": None, "exit_code": None, "metrics": {},
     }
+    # The experiment-management setup for this run's wandb logging (project,
+    # name, group, tags, config) -- staged so both local and SLURM runs wire it.
+    meta["wandb"] = _wandb_meta(root, cfg, meta, exp)
     save_json(os.path.join(run_dir, "meta.json"), meta)
+    save_json(os.path.join(run_dir, "wandb_config.json"), meta["wandb"]["config"])
     git("worktree", "add", "--quiet", "--detach", workdir, commit, root=root)
 
     if launcher == "slurm":
@@ -412,7 +495,7 @@ def _run_worker(root, run_id, detached):
     cfg = load_config(root)
     workdir = meta["workdir"]
     artifacts_src = meta["artifacts_dir"]
-    tb_dir = os.path.join(run_dir, "tb")
+    wandb_dir = os.path.join(run_dir, "wandb")
     os.makedirs(artifacts_src, exist_ok=True)
 
     env = dict(os.environ)
@@ -424,10 +507,12 @@ def _run_worker(root, run_id, detached):
         "RX_RUN_ID": run_id,
         "RX_RUN_DIR": run_dir,
         "RX_ARTIFACTS_DIR": artifacts_src,
-        "RX_TB_DIR": tb_dir,
         "PYTHONUNBUFFERED": "1",
         "PYTHONPATH": os.path.dirname(os.path.abspath(__file__)) + os.pathsep + env.get("PYTHONPATH", ""),
     })
+    # Wire wandb's experiment-management setup through the environment.
+    for k, val in _wandb_env_pairs(meta, run_dir):
+        env[k] = val
 
     meta["status"] = "running"
     meta["started"] = now()
@@ -461,7 +546,7 @@ def _run_worker(root, run_id, detached):
             if os.path.isdir(dest):
                 shutil.rmtree(dest)
             shutil.copytree(artifacts_src, dest)
-        meta["metrics"] = rx_tb.summarize(tb_dir)
+        meta["metrics"] = rx_wandb.summarize(wandb_dir)
         meta["status"] = "done" if code == 0 else "failed"
         meta["exit_code"] = code
     finally:
@@ -492,7 +577,8 @@ def _run_worker(root, run_id, detached):
 def _render_sbatch(cfg, meta, run_dir, workdir, template_path):
     """Assemble the per-run submission script: the committed template's #SBATCH
     resource block + env-setup section, plus the rx-managed contract (log path,
-    shared-FS preflight, RX_* exports, worktree cd, uv build, run command)."""
+    shared-FS preflight, RX_*/WANDB_* exports, worktree cd, uv build, run
+    command)."""
     with open(template_path) as f:
         tmpl = f.read().splitlines()
     directives, env_setup, in_env = [], [], False
@@ -514,7 +600,7 @@ def _render_sbatch(cfg, meta, run_dir, workdir, template_path):
 
     rid = meta["run_id"]
     art = meta["artifacts_dir"]
-    tb = os.path.join(run_dir, "tb")
+    wandb_dir = os.path.join(run_dir, "wandb")
     log = os.path.join(run_dir, "log.txt")
     q = shlex.quote
     venv = os.path.join(workdir, ".venv")
@@ -535,12 +621,13 @@ def _render_sbatch(cfg, meta, run_dir, workdir, template_path):
           "export RX_RUN_ID=%s" % q(rid),
           "export RX_RUN_DIR=%s" % q(run_dir),
           "export RX_ARTIFACTS_DIR=%s" % q(art),
-          "export RX_TB_DIR=%s" % q(tb),
           "export PYTHONUNBUFFERED=1",
-          # rx_tb.py is staged into the run dir (shared FS), so `import rx_tb`
-          # works on the compute node exactly like it does locally.
-          "export PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}" % q(run_dir),
-          "mkdir -p %s %s" % (q(art), q(tb)),
+          # rx_wandb.py is staged into the run dir (shared FS), so `import
+          # rx_wandb` works on the compute node exactly like it does locally.
+          "export PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}" % q(run_dir)]
+    # Wire wandb's experiment-management setup (project/name/group/tags/dirs).
+    L += ["export %s=%s" % (k, q(v)) for k, v in _wandb_env_pairs(meta, run_dir)]
+    L += ["mkdir -p %s %s" % (q(art), q(wandb_dir)),
           "cd %s || { echo 'rx: cannot cd into worktree' >&2; exit 78; }" % q(workdir)]
     if env_setup:
         L += ["", "# --- user environment setup ---"] + env_setup
@@ -593,9 +680,9 @@ def _submit_slurm(root, run_id):
     script_path = os.path.join(run_dir, "job.sbatch")
     with open(script_path, "w") as f:
         f.write(_render_sbatch(cfg, meta, run_dir, workdir, tmpl))
-    # Stage rx_tb into the (shared) run dir so the compute node can import it.
-    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "rx_tb.py"),
-                os.path.join(run_dir, "rx_tb.py"))
+    # Stage rx_wandb into the (shared) run dir so the compute node can import it.
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "rx_wandb.py"),
+                os.path.join(run_dir, "rx_wandb.py"))
 
     r = subprocess.run(["sbatch", "--parsable", script_path], cwd=root,
                        capture_output=True, text=True)
@@ -688,7 +775,7 @@ def _finalize_slurm(root, meta, q):
         if os.path.isdir(dest):
             shutil.rmtree(dest)
         shutil.copytree(artifacts_src, dest)
-    meta["metrics"] = rx_tb.summarize(os.path.join(run_dir, "tb"))
+    meta["metrics"] = rx_wandb.summarize(os.path.join(run_dir, "wandb"))
     state = q.get("state", "")
     status = _map_slurm_state(state)
     meta["slurm_state"] = state
@@ -940,10 +1027,10 @@ def cmd_metrics(args):
     run = _latest_run(root, args.ref)
     if not run:
         die("no run for '%s'" % args.ref)
-    tb = os.path.join(rx_dir(root), "runs", run["run_id"], "tb")
-    summ = rx_tb.summarize(tb)
+    wandb_dir = os.path.join(rx_dir(root), "runs", run["run_id"], "wandb")
+    summ = rx_wandb.summarize(wandb_dir)
     if not summ:
-        die("no scalar metrics found in %s" % tb)
+        die("no scalar metrics found in %s" % wandb_dir)
     rows = [[t, "%.6g" % s["last"], "%.6g" % s["min"], "%.6g" % s["max"],
              str(s["last_step"]), str(s["n"])] for t, s in sorted(summ.items())]
     fmt_table(rows, ["tag", "last", "min", "max", "last_step", "n"])
@@ -1010,6 +1097,10 @@ def main():
                    help="build each run's env with `uv sync` from its committed pyproject/uv.lock")
     s.add_argument("--launcher", choices=["local", "slurm"], default="local",
                    help="where runs execute: local subprocess (default) or a SLURM job (`sbatch`)")
+    s.add_argument("--wandb-project", help="wandb project for this study (default: repo name)")
+    s.add_argument("--wandb-entity", help="wandb entity (team/user); default: your wandb default")
+    s.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online",
+                   help="wandb logging mode (default: online; offline logs locally, sync later)")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_init)
 
@@ -1066,7 +1157,7 @@ def main():
     s.add_argument("ref")
     s.set_defaults(fn=cmd_eval)
 
-    s = sub.add_parser("metrics", help="print TensorBoard scalar summaries for a run")
+    s = sub.add_parser("metrics", help="print scalar metric summaries for a run")
     s.add_argument("ref")
     s.set_defaults(fn=cmd_metrics)
 

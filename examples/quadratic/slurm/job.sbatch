@@ -4,10 +4,11 @@
 #
 # rx assembles the real submission script at `rx run` time:
 #   * keeps your #SBATCH resource block (vary it per branch = a hypothesis);
-#   * injects --output/--error/--job-name (log -> the run dir), the RX_* contract
-#     (RX_RUN_DIR / RX_TB_DIR / RX_ARTIFACTS_DIR), a `cd` into the run's worktree,
-#     the uv env build (with --uv), and the fixed run command;
-#   * stages rx_tb into the run dir so `import rx_tb` works on the compute node.
+#   * injects --output/--error/--job-name (log -> the run dir), the rx contract
+#     (RX_RUN_DIR / RX_ARTIFACTS_DIR + the WANDB_* env that wires this run into
+#     wandb), a `cd` into the run's worktree, the uv env build (with --uv), and
+#     the fixed run command;
+#   * stages rx_wandb into the run dir so `import rx_wandb` works on the node.
 # The repo must be on a filesystem the compute nodes can see (a shared/parallel
 # FS, not /tmp); rx preflights this and fails with a clear message otherwise.
 

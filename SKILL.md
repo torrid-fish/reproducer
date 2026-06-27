@@ -1,15 +1,18 @@
 ---
 name: rx
-description: Drive fast, local ML reproductions with the `rx` CLI — a git-native experiment tree where every node is a branch, runs execute on this machine, and metrics are captured as TensorBoard event files. Use whenever the user wants to reproduce a paper/result locally, run a structured sweep of experiments, or iterate toward a goal under a compute budget without cloud infrastructure.
+description: Drive fast, local ML reproductions with the `rx` CLI — a git-native experiment tree where every node is a branch, runs execute on this machine, and metrics are tracked in Weights & Biases (mirrored locally so rx works offline). Use whenever the user wants to reproduce a paper/result locally, run a structured sweep of experiments, or iterate toward a goal under a compute budget without cloud compute.
 ---
 
 # rx
 
 `rx` drives local ML research the way OpenResearch drives cloud research, minus
-the cloud. Experiments are **git branches**, runs execute as **local
-subprocesses**, and metrics are written as **TensorBoard event files** you can
-chart with `tensorboard --logdir .rx/runs`. All state lives in `.rx/` at the
-repo root (git-ignored). Run `rx <command> -h` for exact flags.
+the cloud **compute**. Experiments are **git branches**, runs execute as **local
+subprocesses** (or SLURM jobs), and metrics are logged to **Weights & Biases** —
+rx wires every run into the right project/group/tags automatically, so charts and
+cross-run comparison live in the wandb UI. Scalars are also **mirrored locally**
+under `.rx/runs/<id>/wandb/` so `rx metrics` / `rx query` work without a network
+round-trip. All rx state lives in `.rx/` at the repo root (git-ignored). Run
+`rx <command> -h` for exact flags.
 
 ## Cardinal rules — these keep results comparable
 
@@ -48,9 +51,19 @@ no usable implementation.
 ### 1. Initialize
 ```sh
 cd <the-repo>            # a git repo whose baseline branch holds the seed code
+wandb login                            # once per machine (or set WANDB_API_KEY; or use --wandb-mode offline)
 rx init --uv --cmd "python train.py"   # --uv: build each run's env from its committed lockfile
+#   wandb project defaults to the repo name; override with --wandb-project / --wandb-entity,
+#   or `rx init --wandb-mode offline` to log locally only and `wandb sync` later.
 rx run                                 # run the baseline first → a control EVAL.md + metrics
 ```
+**Tracking setup.** rx owns the wandb experiment-management layout so runs stay
+comparable: one **project** per study (the repo), each run **named** by its
+run_id, **grouped** with its round's siblings, **tagged** by slug/round/launcher,
+and carrying a **config** block (branch, parent, commit, command). It's all wired
+through `WANDB_*` env vars, so experiment code just calls `wandb.init()` (or the
+bundled `rx_wandb` wrapper) — see step 5. Add `wandb` to each branch's deps so
+runs can import it (`uv add wandb` with `--uv`).
 
 ### Environments — per-node, never a stale shared `.venv`
 With `--uv`, each run is built and executed in its **own isolated git worktree**,
@@ -106,11 +119,11 @@ git add slurm/job.sbatch && git commit -m "slurm: resources"   # COMMIT it
    `module load` / `conda` / `source` lines that run on the compute node.
 
 `rx` owns the rest, injected at `rx run` time: `--output`/`--error`/`--job-name`
-(log path points into the run dir), the `RX_*` contract (`RX_TB_DIR` /
-`RX_ARTIFACTS_DIR` / `RX_RUN_DIR`), the `cd` into the run's worktree, the `--uv`
-env build, and the run command. `rx_tb` is staged into the (shared) run dir and
-put on `PYTHONPATH`, so `import rx_tb` works on the compute node exactly as it
-does locally.
+(log path points into the run dir), the rx contract (`RX_RUN_DIR` /
+`RX_ARTIFACTS_DIR`) plus the `WANDB_*` env that wires this run into wandb, the
+`cd` into the run's worktree, the `--uv` env build, and the run command.
+`rx_wandb` is staged into the (shared) run dir and put on `PYTHONPATH`, so
+`import rx_wandb` works on the compute node exactly as it does locally.
 
 #### SLURM requirements & gotchas
 - **The repo must be on a filesystem the compute nodes can see** (a shared/parallel
@@ -154,12 +167,22 @@ its parent (the "forgot to commit" guard); pass `--force` to run it deliberately
 
 ### 5. Make runs emit evidence
 While editing a node, have the code write inspectable evidence — not just a log:
-- **scalars** via `rx_tb.SummaryWriter(os.environ["RX_TB_DIR"])` (`add_scalar(tag,
-  value, step)`), or any tool that writes TB event files (torch/TF
-  `SummaryWriter`) pointed at `$RX_TB_DIR`;
+- **scalars** to wandb. The standard setup is already wired through the env, so
+  the code is vanilla wandb:
+  ```python
+  import rx_wandb                                   # bundled wrapper; on PYTHONPATH
+  rx_wandb.init(config={"lr": lr})                  # → wandb.init(), auto-configured
+  rx_wandb.log({"loss": loss, "acc": acc}, step=s)  # → wandb.log() + local mirror
+  rx_wandb.finish()
+  ```
+  Plain `import wandb; wandb.init(); wandb.log(...)` works too — rx exports the
+  `WANDB_*` env wandb reads natively. The `rx_wandb` wrapper additionally mirrors
+  each scalar to `.rx/runs/<id>/wandb/rx_scalars.jsonl` so `rx metrics` / `rx
+  query` work offline; with plain `wandb` you still get last-value summaries
+  locally, and full history/charts in the wandb UI.
 - **artifacts** (an `EVAL.md`, per-sample breakdowns, rollouts, CSVs) written to
   `$RX_ARTIFACTS_DIR`. They're archived per-run and read back with `rx eval` /
-  `rx artifact`. `rx` puts `rx_tb` on `PYTHONPATH`, so `import rx_tb` just works.
+  `rx artifact`. `rx` puts `rx_wandb` on `PYTHONPATH`, so `import rx_wandb` just works.
 
 ### 6. Launch and drive a per-completion loop
 ```sh
@@ -180,10 +203,11 @@ reconcile against `rx runs` every wake. `drained: no runs in flight` is the exit
 Read results before deciding — don't infer from status:
 ```sh
 rx eval <run|branch>          # the EVAL.md
-rx metrics <run|branch>       # TB scalar summaries (last/min/max/n)
+rx metrics <run|branch>       # scalar summaries (last/min/max/n), from the local mirror
 rx status <branch>            # branch, parent, latest commit + a `git diff parent...commit` recipe
 rx query "select branch, last from metrics where tag='loss' order by last"
-tensorboard --logdir .rx/runs # chart every run together
+# chart every run together in the wandb UI: open the run's project, group by
+# `group` (the round) or filter by tag/slug — comparison lives there.
 ```
 - **Refill** — mediocre/inconclusive: launch the next queued child.
 - **Promote** — clear win: this node becomes the **parent for the next round**,
@@ -193,16 +217,16 @@ tensorboard --logdir .rx/runs # chart every run together
 ## Command reference
 | Command | What it does |
 |---|---|
-| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--baseline <b>]` | Create `.rx/`, record the fixed run command; `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`. Git-ignores `.rx/`, `artifacts/`, `.venv/`. |
+| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--wandb-project <p>] [--wandb-entity <e>] [--wandb-mode online\|offline\|disabled] [--baseline <b>]` | Create `.rx/`, record the fixed run command + wandb settings; `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`. Git-ignores `.rx/`, `artifacts/`, `.venv/`, `wandb/`. |
 | `rx cmd [--set "<c>"]` | View or set the run command. |
 | `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"]` | Create child branch `exp/<slug>` off a parent. |
-| `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, TB metrics. |
+| `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, wandb metrics (mirrored locally). |
 | `rx wait [<branch>] [--timeout <s>]` | Block on one branch's run, or (no arg) the next completion in the project. |
 | `rx tree` / `rx runs` | Print the experiment tree / the run table. |
 | `rx status <ref>` | Branch, parent, latest run + commit, and a local `git diff` recipe. |
 | `rx logs <ref> [--head] [--bytes N]` | Read a run's terminal log. |
 | `rx eval <ref>` / `rx artifact <ref> [key]` | Read `EVAL.md` / list-or-read artifacts. |
-| `rx metrics <ref>` | TensorBoard scalar summaries for a run. |
+| `rx metrics <ref>` | Scalar metric summaries for a run (from the local wandb mirror). |
 | `rx desc <slug> [--set <t> \| --stdin]` | View/set an experiment's notes. |
 | `rx query "<sql>"` | Read-only SQL over `experiments`, `runs`, `metrics`. |
 
@@ -213,8 +237,11 @@ from `rx runs`.
 - **`rx` runs the working tree**, not a remote tip — but commit before running so
   the run's `commit` field and the `git diff parent...commit` recipe are
   meaningful. A dirty tree is recorded as `dirty: true`.
-- `.rx/`, `artifacts/` and `.venv/` are git-ignored, so experiment-branch diffs
-  show **only the real code change** — the diff is the hypothesis.
+- `.rx/`, `artifacts/`, `.venv/` and `wandb/` are git-ignored, so experiment-branch
+  diffs show **only the real code change** — the diff is the hypothesis.
+- **Each run = one wandb run** in the project, named by run_id, grouped by round,
+  tagged by slug/round/launcher, with branch/parent/commit/command in its config.
+  Re-running a branch makes a new run_id (and a new wandb run), so history is kept.
 - With `--uv`, dependency changes are first-class hypotheses: edit
   `pyproject.toml`, run `uv lock`, and commit `pyproject.toml` + `uv.lock` on the
   child's branch — the run rebuilds the env from that lock.

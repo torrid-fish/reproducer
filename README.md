@@ -3,16 +3,20 @@
 A from-scratch, **local-first** take on the OpenResearch (`orx`) workflow. It
 keeps the parts of `orx` that make fast reproductions efficient — the git
 experiment tree, the fixed-run-command contract, evidence-first runs, and the
-stacked-bushes research loop — but runs everything **on your own machine** and
-logs metrics as **TensorBoard event files** instead of to a cloud service.
+stacked-bushes research loop — but runs **compute on your own machine** and
+tracks metrics in **Weights & Biases** the standard way, with every run wired
+into the right project/group/tags automatically.
 
-No cloud backend, no Weights & Biases, no required third-party packages: the core
-is pure Python stdlib + git. `tensorboard` is optional (only for charting).
+The rx CLI itself is pure Python stdlib + git (it never imports `wandb`).
+Experiment code logs to wandb (a normal dependency on each branch); scalars are
+**mirrored locally** under `.rx/runs/<id>/wandb/`, so `rx metrics` / `rx query`
+work offline while charts and cross-run comparison live in the wandb UI.
 
 ## Why this works locally
 `orx`'s code layer is *already* just plain git — every experiment is a branch and
-the diff is the hypothesis. Only its cloud compute and its DuckDB "evidence" store
-are proprietary, and both have clean local equivalents:
+the diff is the hypothesis. Only its cloud **compute** is proprietary; its
+experiment tracking (W&B) and evidence store have clean local-friendly
+equivalents:
 
 | orx | rx |
 |---|---|
@@ -21,15 +25,15 @@ are proprietary, and both have clean local equivalents:
 | run = cloud-provisioned execution | run = local subprocess **or** a SLURM job, by launcher (`rx run`) |
 | fresh container per run (clean env) | fresh worktree + `uv sync --frozen` per run (`--uv`) |
 | `.openresearch/artifacts/` → cloud | `$RX_ARTIFACTS_DIR` → `.rx/runs/<id>/artifacts/` |
-| W&B metrics | TensorBoard event files in `$RX_TB_DIR` |
+| W&B metrics | **W&B metrics** (rx wires project/group/tags/config) + a local scalar mirror |
 | DuckDB evidence DB | in-memory SQLite over `.rx/` metadata (`rx query`) |
 | `orx skill` manual | `SKILL.md` |
 
 ## Layout
 ```
 rx/
-  rx              # the CLI (executable; python3 stdlib only)
-  rx_tb.py        # zero-dependency TensorBoard scalar writer + reader
+  rx              # the CLI (executable; python3 stdlib only — never imports wandb)
+  rx_wandb.py     # the rx↔wandb bridge: idiomatic wandb logging + stdlib read-back
   SKILL.md        # the methodology (cardinal rules + reproduction loop)
   examples/quadratic/   # a self-contained demo experiment
 ```
@@ -46,10 +50,11 @@ ln -s "$PWD/rx" ~/.claude/skills/rx
 
 ## 60-second tour (the included demo)
 ```sh
+pip install wandb               # the demo's train.py logs to wandb
 mkdir demo && cp rx/examples/quadratic/* demo/ && cd demo
 git init -q && git add -A && git commit -qm "baseline: quadratic seed"
 
-rx init --cmd "bash run.sh"     # record the fixed run command
+rx init --cmd "bash run.sh" --wandb-mode offline   # offline = log locally, no login needed
 rx run                          # baseline control run
 
 rx new "LR 0.5" --parent main --desc "lr=0.5 in config.json"
@@ -60,7 +65,7 @@ rx run lr-0-5
 rx tree
 rx metrics lr-0-5
 rx query "select branch, last from metrics where tag='loss' order by last"
-tensorboard --logdir .rx/runs   # chart all runs together
+# drop `--wandb-mode offline` (after `wandb login`) to chart/compare runs in the wandb UI
 ```
 
 ## Environments (`uv`) — each node gets its own
@@ -100,26 +105,31 @@ The committed `slurm/job.sbatch` has two user-owned zones — the **`#SBATCH`
 resource block** (changing it per branch is a first-class hypothesis) and an
 optional **env-setup** section (`module load` / `conda`, between the
 `# rx:env-setup` markers). `rx` injects the rest at submit time: the log path,
-the `RX_*` contract (so `import rx_tb` works on the compute node — it's staged
-into the shared run dir), the worktree `cd`, the `--uv` env build, and the run
-command. **The repo must live on a filesystem the compute nodes can see**; the
+the rx contract plus the `WANDB_*` env (so `import rx_wandb` works and the run
+lands in the right wandb project — `rx_wandb` is staged into the shared run dir),
+the worktree `cd`, the `--uv` env build, and the run command. **The repo must
+live on a filesystem the compute nodes can see**; the
 generated script preflights this and fails with a clear message (not an opaque
 signal) if it can't. See `examples/quadratic/slurm/job.sbatch` for a reference
 template and `SKILL.md` for the full workflow.
 
 ## Logging metrics from your experiment code
-`rx` sets `RX_TB_DIR`, `RX_ARTIFACTS_DIR`, `RX_RUN_DIR` and puts `rx_tb` on
-`PYTHONPATH`. Either use the bundled zero-dependency writer:
+`rx` wires the whole wandb experiment-management setup through the environment
+(`WANDB_PROJECT`/`WANDB_NAME`/`WANDB_RUN_GROUP`/`WANDB_TAGS`/`WANDB_DIR`/…) and
+puts `rx_wandb` on `PYTHONPATH`, so the code is plain wandb:
 ```python
-import os, rx_tb
-w = rx_tb.SummaryWriter(os.environ["RX_TB_DIR"])
-w.add_scalar("loss", loss, step)
-w.close()
+import rx_wandb
+rx_wandb.init(config={"lr": lr})                 # → wandb.init(), auto-configured
+rx_wandb.log({"loss": loss, "acc": acc}, step=s) # → wandb.log() + local mirror
+rx_wandb.finish()
 ```
-…or point torch/TF's own `SummaryWriter` at `os.environ["RX_TB_DIR"]` — the
-on-disk format is identical (verified against the real TensorBoard reader and the
-standard CRC32C test vector). Write an `EVAL.md` (and any breakdowns/rollouts) to
-`os.environ["RX_ARTIFACTS_DIR"]` to read back with `rx eval` / `rx artifact`.
+`rx_wandb` is a thin wrapper over `wandb` that also mirrors each scalar to
+`.rx/runs/<id>/wandb/rx_scalars.jsonl`, so `rx metrics` / `rx query` work offline.
+Plain `import wandb; wandb.init(); wandb.log(...)` works too — the same env wires
+it up; rx then reads back last-value summaries from wandb's own
+`wandb-summary.json`, with full history/charts in the wandb UI. Write an `EVAL.md`
+(and any breakdowns/rollouts) to `os.environ["RX_ARTIFACTS_DIR"]` to read back
+with `rx eval` / `rx artifact`.
 
 ## What's intentionally omitted vs orx
 - **Cloud compute / provisioning** — runs are local or on your own SLURM cluster;
@@ -127,4 +137,5 @@ standard CRC32C test vector). Write an `EVAL.md` (and any breakdowns/rollouts) t
 - **Literature search (`orx lit`/`paper`)** — use the `deep-research` skill or a
   browser; not part of the local loop.
 - **Report upload** — write a local `report.md`; there's no board to publish to.
-- Metrics are **TensorBoard**, not W&B (by design).
+- Experiment **tracking is W&B** (like orx); only the *compute* is local. Use
+  `--wandb-mode offline` (then `wandb sync`) if you want to stay fully local.

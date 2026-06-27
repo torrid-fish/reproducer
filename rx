@@ -1094,6 +1094,22 @@ def _headline_pattern(cfg, exps, slug):
     return cfg.get("headline_metric")
 
 
+def _slug_for(root, exps, ref):
+    """Resolve a slug / exp/<slug> / raw branch / '@'|'.' (current branch) to a
+    slug, or None if it names no experiment (e.g. the baseline branch)."""
+    if ref in ("@", "."):
+        ref = current_branch(root)
+    if ref in exps:
+        return ref
+    s = ref[4:] if ref.startswith("exp/") else ref
+    if s in exps:
+        return s
+    for slug, m in exps.items():
+        if m["branch"] == ref:
+            return slug
+    return None
+
+
 def cmd_tree(args):
     root = repo_root()
     cfg = load_config(root)
@@ -1109,29 +1125,71 @@ def cmd_tree(args):
         rs = runs_for_branch(root, branch)
         return rs[-1] if rs else None
 
-    def render(slug, prefix, last):
+    def label(slug):
         m = exps[slug]
         run = latest(m["branch"])
-        tag = ""
-        if run:
-            metric = ""
-            pick = _pick_metric(run.get("metrics"), _headline_pattern(cfg, exps, slug))
-            if pick:
-                metric = "  %s=%.4g" % (pick[0], pick[1]["last"])
-            tag = "  [%s%s]" % (run["status"], metric)
+        if not run:
+            return m["title"]
+        metric = ""
+        pick = _pick_metric(run.get("metrics"), _headline_pattern(cfg, exps, slug))
+        if pick:
+            metric = "  %s=%.4g" % (pick[0], pick[1]["last"])
+        return "%s  [%s%s]" % (m["title"], run["status"], metric)
+
+    depth = getattr(args, "depth", None)
+
+    def render(slug, prefix, last, marker="", expand=True, lvl=0):
         elbow = "└─ " if last else "├─ "
-        print("%s%s%s%s" % (prefix, elbow, m["title"], tag))
-        kids = children.get(slug, [])
+        print("%s%s%s%s" % (prefix, elbow, marker, label(slug)))
         ext = "   " if last else "│  "
+        kids = children.get(slug, [])
+        if not expand or not kids:
+            return
+        if depth is not None and lvl + 1 > depth:
+            print("%s%s└─ … (%d more)" % (prefix, ext, len(kids)))
+            return
         for i, c in enumerate(kids):
-            render(c, prefix + ext, i == len(kids) - 1)
+            render(c, prefix + ext, i == len(kids) - 1, lvl=lvl + 1)
 
     print("%s  (baseline: %s)" % (os.path.basename(root), cfg["baseline_branch"]))
+    if not exps:
+        print("(no experiments yet -- `rx new \"<title>\"`)")
+        return
+
+    # --focus [ref]: ancestor spine + the focus node's subtree + its siblings
+    # (the current round). Default ref = the current branch.
+    if getattr(args, "focus", None) is not None:
+        focus = _slug_for(root, exps, args.focus)
+        if focus is None:
+            print("(focus '%s' is not an experiment -- showing the full tree)"
+                  % args.focus)
+        else:
+            chain, s = [], exps[focus].get("parent_slug")
+            while s is not None:
+                chain.append(s)
+                s = exps[s].get("parent_slug")
+            prefix = ""
+            for anc in reversed(chain):          # root-most spine down to parent
+                print("%s└─ %s" % (prefix, label(anc)))
+                prefix += "   "
+            sibs = children.get(exps[focus].get("parent_slug"), [])
+            for i, sib in enumerate(sibs):       # the focus node's round
+                render(sib, prefix, i == len(sibs) - 1,
+                       marker="▸ " if sib == focus else "",
+                       expand=sib == focus)
+            return
+
+    # rx tree <ref>: just the subtree rooted at that node.
+    if getattr(args, "ref", None):
+        focus = _slug_for(root, exps, args.ref)
+        if focus is None:
+            die("no experiment '%s'" % args.ref)
+        render(focus, "", True)
+        return
+
     roots = children.get(None, [])
     for i, s in enumerate(roots):
         render(s, "", i == len(roots) - 1)
-    if not exps:
-        print("(no experiments yet -- `rx new \"<title>\"`)")
 
 
 def cmd_runs(args):
@@ -1392,6 +1450,13 @@ def main():
     s.set_defaults(fn=cmd_wait)
 
     s = sub.add_parser("tree", help="print the experiment tree")
+    s.add_argument("ref", nargs="?",
+                   help="print only the subtree rooted at this slug/branch")
+    s.add_argument("--focus", nargs="?", const="@", metavar="REF",
+                   help="ancestor spine + this node's subtree + its round's "
+                        "siblings (default: the current branch)")
+    s.add_argument("--depth", type=int, metavar="N",
+                   help="cap rendered descendant depth (elide deeper nodes)")
     s.set_defaults(fn=cmd_tree)
 
     s = sub.add_parser("runs", help="list runs")

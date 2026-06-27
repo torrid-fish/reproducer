@@ -258,7 +258,7 @@ rx query "select branch, last from metrics where tag='loss' order by last"
 | `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"] [--metric <key>]` | Create child branch `exp/<slug>` off a parent. `--metric` sets the headline metric this node (and its descendants) display in the tree, overriding the inherited/study default. |
 | `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, wandb metrics (mirrored locally). |
 | `rx wait [<branch>] [--timeout <s>]` | Block on one branch's run, or (no arg) the next completion in the project. |
-| `rx tree` / `rx runs` | Print the experiment tree / the run table. |
+| `rx tree [<ref>] [--focus [<ref>]] [--depth N]` / `rx runs` | Print the experiment tree / the run table. Bare `rx tree` prints the **whole** tree (how you spot the flat-fan failure mode). `<ref>` prints just the subtree rooted at that node; `--focus [<ref>]` shows the ancestor spine + that node's subtree + its round's siblings (default `<ref>` = the current branch) — the everyday "where am I / where next" view once the tree grows large; `--depth N` caps rendered descendant depth. |
 | `rx status <ref>` | Branch, parent, latest run + commit, and a local `git diff` recipe. |
 | `rx logs <ref> [--head] [--bytes N]` | Read a run's terminal log. |
 | `rx eval <ref>` / `rx artifact <ref> [key]` | Read `EVAL.md` / list-or-read artifacts. |

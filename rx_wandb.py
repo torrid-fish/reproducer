@@ -76,6 +76,12 @@ def init(config=None, **kwargs):
             pass
     if config:
         cfg.update(config)
+    # A `_note` key in config is promoted to wandb's native run "Notes" field
+    # rather than logged as a config column, so config.json stays the single
+    # source of truth but the annotation shows up where wandb expects it.
+    note = cfg.pop("_note", None)
+    if note is not None and "notes" not in kwargs:
+        kwargs["notes"] = note
     kwargs.setdefault("config", cfg)
     # project / name / group / tags / dir / mode are read by wandb directly from
     # the WANDB_* env vars rx sets, so the standard call is already wired up.

@@ -251,6 +251,20 @@ def _wandb_meta(root, cfg, meta, exp):
     tags = [t for t in (slug,
                         ("round:" + round_of) if round_of else None,
                         meta.get("launcher", "local")) if t]
+    config = {
+        "branch": meta["branch"],
+        "parent": parent_branch,
+        "commit": meta["commit"],
+        "command": meta["command"],
+        "run_id": meta["run_id"],
+        "slug": slug,
+    }
+    # The experiment's description (`rx new --desc` / `rx desc`) rides along as
+    # `_note`, which rx_wandb promotes to wandb's native run "Notes" field -- so
+    # the rx-side description is the single source of truth and shows up in the UI.
+    desc = (exp.get("description") if exp else None) or ""
+    if desc.strip():
+        config["_note"] = desc
     return {
         "project": _project_name(root, cfg),
         "entity": cfg.get("wandb_entity"),
@@ -258,14 +272,7 @@ def _wandb_meta(root, cfg, meta, exp):
         "name": meta["run_id"],
         "group": group,
         "tags": tags,
-        "config": {
-            "branch": meta["branch"],
-            "parent": parent_branch,
-            "commit": meta["commit"],
-            "command": meta["command"],
-            "run_id": meta["run_id"],
-            "slug": slug,
-        },
+        "config": config,
     }
 
 

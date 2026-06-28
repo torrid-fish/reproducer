@@ -214,6 +214,11 @@ While editing a node, have the code write inspectable evidence — not just a lo
   never need a separate `import wandb`. The local mirror
   (`.rx/runs/<id>/wandb/rx_scalars.jsonl`) is what makes `rx metrics` / `rx query`
   work offline; full history/charts live in the wandb UI.
+  rx already records `branch`, `parent`, `commit`, `command`, `run_id`, and `slug`
+  in the run config, so **don't pass those keys again** in your own `config=` — they'd
+  shadow rx's. The experiment's description (`rx new --desc` / `rx desc`) is carried
+  into wandb's native run **Notes** field automatically, so you rarely set a note by
+  hand; to override it from code, pass `rx_wandb.init(notes="...")`.
 - **artifacts** (an `EVAL.md`, per-sample breakdowns, rollouts, CSVs) written to
   `$RX_ARTIFACTS_DIR`. They're archived per-run and read back with `rx eval` /
   `rx artifact`. `import rx_wandb` resolves to the vendored repo copy (rx also

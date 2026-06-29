@@ -21,6 +21,11 @@ Two audiences share this one module, with a clean dependency split:
     works too -- rx sets the WANDB_* env wandb reads natively -- but only the
     rx_wandb wrapper writes the local mirror.)
 
+    Under multi-GPU (FSDP/DDP via torchrun/accelerate/srun) the script runs as N
+    processes; rx_wandb logs only from global rank 0 by default, so you can call
+    init/log/finish unconditionally on every rank without corrupting the mirror.
+    Use `rx_wandb.is_main_process()` to guard your own once-per-run side effects.
+
   * THE rx CLI reads those metrics back with NO dependency on wandb (it runs
     outside the run's venv, stdlib-only): `summarize()` / `read_dir()` parse the
     local mirror, falling back to wandb's own `wandb-summary.json` when a run
@@ -36,10 +41,91 @@ comparison live in the wandb UI.
 
 import json
 import os
+import sys
 import time
 
 # The local scalar mirror, written next to wandb's own run files (in RX_WANDB_DIR).
 SCALAR_FILE = "rx_scalars.jsonl"
+
+
+# --- distributed rank awareness --------------------------------------------
+#
+# Under FSDP / DDP (torchrun, accelerate, srun), the SAME training script runs as
+# N processes. If every rank called wandb.log() and wrote the local mirror, they
+# would interleave lines into one rx_scalars.jsonl and inflate every metric's `n`
+# N-fold -- silently corrupting `rx metrics` / the tree headline. So by default
+# rx_wandb logs ONLY from global rank 0; non-zero ranks make init/log/finish
+# no-ops. Set RX_WANDB_ALL_RANKS=1 to opt every rank back in (rare).
+#
+# Global rank is read from whichever launcher set it; LOCAL_RANK is the last
+# resort (it equals global rank on a single node, which is the common case).
+_RANK_ENV = ("RANK", "SLURM_PROCID", "OMPI_COMM_WORLD_RANK", "PMI_RANK", "LOCAL_RANK")
+
+
+def _rank():
+    for k in _RANK_ENV:
+        v = os.environ.get(k)
+        if v not in (None, ""):
+            try:
+                return int(v)
+            except ValueError:
+                continue
+    return 0
+
+
+def is_main_process():
+    """True on global rank 0 -- the rank rx_wandb logs from. Use it to guard any
+    side effects you want to happen once per run (writing EVAL.md, saving a final
+    checkpoint), e.g. `if rx_wandb.is_main_process(): ...`."""
+    return _rank() == 0
+
+
+def _should_log():
+    return os.environ.get("RX_WANDB_ALL_RANKS") == "1" or _rank() == 0
+
+
+# --- resumable-run contract (chained SLURM jobs sharing one wandb run) ------
+#
+# `rx run` under `--resumable` runs a node as a self-resubmitting SLURM job chain:
+# each link trains for a wall-time budget, checkpoints, and the scheduler starts
+# the next link -- all sharing one wandb run -- until the script signals it is
+# logically finished. The script reads its budget from run_budget_sec() and calls
+# mark_done() exactly once when training is truly complete (NOT on a budget-driven
+# save/exit). These are no-ops outside a resumable rx run, so the same code runs
+# fine as a one-shot.
+
+def run_budget_sec():
+    """Seconds rx budgets THIS chain link before the scheduler kills it (the
+    committed `#SBATCH --time` minus a safety margin), or None outside a resumable
+    rx run. Checkpoint and exit before this elapses; the next link resumes."""
+    v = os.environ.get("RX_RUN_BUDGET_SEC")
+    try:
+        return int(v) if v not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def mark_done():
+    """Signal that this run is logically COMPLETE so a resumable rx chain stops
+    resubmitting (it writes the marker file rx watches, $RX_DONE_MARKER). Call it
+    once, when training has truly finished -- never on a budget-driven save/exit,
+    or the chain would stop early. No-op off rank 0 or outside a resumable run."""
+    if not is_main_process():
+        return
+    path = os.environ.get("RX_DONE_MARKER")
+    if not path:
+        return
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(path, "w") as f:
+            f.write("%f\n" % time.time())
+    except OSError as e:
+        # A completed run that can't record completion would be re-trained by the
+        # chain's successor -- make that loud rather than silent.
+        sys.stderr.write("rx_wandb: FAILED to write DONE marker %s: %s\n" % (path, e))
+        sys.stderr.flush()
 
 
 # --- write side (idiomatic wandb; imports wandb lazily) --------------------
@@ -57,6 +143,12 @@ def init(config=None, **kwargs):
     Extra kwargs are forwarded to `wandb.init` verbatim.
     """
     global _run, _auto_step
+    # Non-main ranks under FSDP/DDP don't log -- one wandb run + one mirror per
+    # job, owned by rank 0. (RX_WANDB_ALL_RANKS=1 opts every rank back in.)
+    if not _should_log():
+        _run = None
+        _auto_step = 0
+        return None
     try:
         import wandb
     except ImportError as e:
@@ -106,6 +198,8 @@ def _open_sidecar():
 def log(data, step=None, **kwargs):
     """Log a dict of metrics to wandb and mirror its scalars locally."""
     global _auto_step
+    if not _should_log():
+        return
     import wandb
     wandb.log(data, step=step, **kwargs)
     if step is None:
@@ -143,9 +237,14 @@ def _mirror(data, step):
     _sidecar.flush()
 
 
-def finish(*args, **kwargs):
-    """End the wandb run and close the local mirror."""
+def finish(*args, done=False, **kwargs):
+    """End the wandb run and close the local mirror. Pass `done=True` to also mark
+    a resumable rx run complete (sugar for calling mark_done() first)."""
     global _sidecar
+    if done:
+        mark_done()
+    if not _should_log():
+        return
     try:
         import wandb
         wandb.finish(*args, **kwargs)

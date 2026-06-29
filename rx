@@ -58,6 +58,11 @@ SLURM_TEMPLATE = """\
 #     so setting those here has no effect.
 #
 # === 1) Resource block: edit freely; this IS the committed hypothesis. ========
+# Multi-GPU is just more resources here: bump --gres (e.g. gpu:8) and set the run
+# command to a distributed launcher (`torchrun --nproc_per_node=8 train.py` or
+# `accelerate launch ... train.py`). rx_wandb logs from rank 0 only, so logging
+# stays correct with no code changes. For a run that outlives one time window,
+# `rx init --launcher slurm --resumable` injects a self-resubmitting chain.
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:1
 #SBATCH --time=01:00:00
@@ -295,6 +300,9 @@ def _wandb_env_pairs(meta, run_dir):
     ]
     if w.get("entity"):
         pairs.append(("WANDB_ENTITY", w["entity"]))
+    # A resumable chain's links all resume the SAME wandb run (shared run_id).
+    if meta.get("resumable"):
+        pairs.append(("WANDB_RESUME", "allow"))
     return [(k, v) for k, v in pairs if v not in (None, "")]
 
 
@@ -321,8 +329,12 @@ def cmd_init(args):
     }
     if getattr(args, "metric", None):
         cfg["headline_metric"] = args.metric
+    if getattr(args, "resumable", False) and launcher != "slurm":
+        die("--resumable only applies to --launcher slurm (chaining is a SLURM job feature)")
     if launcher == "slurm":
         cfg["slurm_template"] = "slurm/job.sbatch"
+        if getattr(args, "resumable", False):
+            cfg["slurm_resumable"] = True
     save_json(config_path(root), cfg)
     os.makedirs(os.path.join(rxd, "experiments"), exist_ok=True)
     os.makedirs(os.path.join(rxd, "runs"), exist_ok=True)
@@ -360,6 +372,12 @@ def cmd_init(args):
         print("        process. Edit the #SBATCH block in %s, then" % cfg["slurm_template"])
         print("        `git add %s` and commit it on the baseline (and every branch)." % cfg["slurm_template"])
         print("        The repo must live on a filesystem the compute nodes can see.")
+        if cfg.get("slurm_resumable"):
+            print("  resumable       : on -- each node is a self-resubmitting job CHAIN, one wandb run.")
+            print("        Budget per link = `#SBATCH --time` minus a margin; read it with")
+            print("        `rx_wandb.run_budget_sec()` (checkpoint + exit before it), and call")
+            print("        `rx_wandb.mark_done()` once when training is truly finished. Stop a")
+            print("        chain with `rx cancel <ref>`.")
     if args.uv:
         print("  NOTE: commit pyproject.toml AND uv.lock on every branch so each run's env is reproducible.")
         print("        Add `wandb` to the deps (`uv add wandb`) so runs can log metrics.")
@@ -574,12 +592,20 @@ def cmd_run(args):
     workdir = os.path.join(rx_dir(root), "worktrees", run_id)
     artifacts_dir = os.path.join(workdir, cfg.get("artifacts_dir", "artifacts"))
     launcher = cfg.get("launcher", "local")
+    # A resumable run is a chain of SLURM jobs (one wandb run) that resubmit until
+    # the script calls rx_wandb.mark_done() (writes done_marker). Only meaningful
+    # on SLURM; local runs once.
+    resumable = bool(cfg.get("slurm_resumable")) and launcher == "slurm"
     meta = {
         "run_id": run_id, "branch": branch, "slug": exp["slug"] if exp else None,
         "commit": commit, "command": cmd, "workdir": workdir, "artifacts_dir": artifacts_dir,
         "launcher": launcher, "status": "pending", "created": now(), "started": None,
         "ended": None, "exit_code": None, "metrics": {},
     }
+    if resumable:
+        meta["resumable"] = True
+        meta["done_marker"] = os.path.join(run_dir, "DONE")
+        meta["chain_jobs"] = []
     # The experiment-management setup for this run's wandb logging (project,
     # name, group, tags, config) -- staged so both local and SLURM runs wire it.
     meta["wandb"] = _wandb_meta(root, cfg, meta, exp)
@@ -741,6 +767,51 @@ def _run_worker(root, run_id, detached):
 # handle, and derives state from `sacct`/`squeue` -- surviving a dropped login
 # session, and letting `rx wait` poll the queue once for every in-flight job.
 
+def _slurm_time_to_sec(t):
+    """Parse a SLURM --time value to seconds. Accepts the documented forms:
+    minutes, MM:SS, HH:MM:SS, D-HH, D-HH:MM, D-HH:MM:SS. None if unparseable."""
+    days = 0
+    t = t.strip()
+    if "-" in t:
+        d, t = t.split("-", 1)
+        try:
+            days = int(d)
+        except ValueError:
+            return None
+    try:
+        parts = [int(x) for x in t.split(":")] if t else []
+    except ValueError:
+        return None
+    if days:  # D[-HH[:MM[:SS]]]
+        h = parts[0] if len(parts) > 0 else 0
+        m = parts[1] if len(parts) > 1 else 0
+        s = parts[2] if len(parts) > 2 else 0
+    elif len(parts) == 3:   # HH:MM:SS
+        h, m, s = parts
+    elif len(parts) == 2:   # MM:SS
+        h, m, s = 0, parts[0], parts[1]
+    elif len(parts) == 1:   # bare minutes
+        h, m, s = 0, parts[0], 0
+    else:
+        return None
+    return days * 86400 + h * 3600 + m * 60 + s
+
+
+def _chain_link_budget(directives):
+    """Per-link wall-time budget for a resumable chain: the committed `--time`
+    minus a safety margin (max(5 min, 8%)), so the script checkpoints and exits
+    before the scheduler kills the job. None if no parseable --time is committed."""
+    total = None
+    for d in directives:
+        m = re.search(r"--time(?:=|\s+)(\S+)", d)
+        if m:
+            total = _slurm_time_to_sec(m.group(1))
+            break
+    if not total:
+        return None
+    return max(60, total - max(300, int(total * 0.08)))
+
+
 def _render_sbatch(cfg, meta, run_dir, workdir, template_path):
     """Assemble the per-run submission script: the committed template's #SBATCH
     resource block + env-setup section, plus the rx-managed contract (log path,
@@ -792,6 +863,18 @@ def _render_sbatch(cfg, meta, run_dir, workdir, template_path):
           # rx_wandb.py is staged into the run dir (shared FS), so `import
           # rx_wandb` works on the compute node exactly like it does locally.
           "export PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}" % q(run_dir)]
+    if meta.get("resumable"):
+        # The chain's contract for the run command (read via rx_wandb): a budget to
+        # checkpoint+exit before, and the marker file to write when truly finished.
+        L += ["export RX_DONE_MARKER=%s" % q(meta["done_marker"])]
+        budget = _chain_link_budget(directives)
+        if budget:
+            L += ["export RX_RUN_BUDGET_SEC=${RX_RUN_BUDGET_SEC:-%d}" % budget]
+        else:
+            print("rx: WARNING --resumable but no parseable `#SBATCH --time` in %s -- "
+                  "no RX_RUN_BUDGET_SEC; the script gets no budget to checkpoint+exit before "
+                  "the kill, so links can't make progress. Add a --time." % cfg.get("slurm_template", "the template"),
+                  file=sys.stderr)
     # Wire wandb's experiment-management setup (project/name/group/tags/dirs).
     L += ["export %s=%s" % (k, q(v)) for k, v in _wandb_env_pairs(meta, run_dir)]
     L += ["mkdir -p %s %s" % (q(art), q(wandb_dir)),
@@ -811,7 +894,49 @@ def _render_sbatch(cfg, meta, run_dir, workdir, template_path):
               "export VIRTUAL_ENV=%s" % q(venv),
               "export PATH=%s:$PATH" % q(os.path.join(venv, "bin")),
               "uv pip freeze > %s 2>/dev/null || true" % q(os.path.join(art, "requirements.lock.txt"))]
-    L += ["", "# --- rx: the fixed run command ---", meta["command"], ""]
+    if meta.get("resumable"):
+        done = meta["done_marker"]
+        failed = os.path.join(run_dir, "FAILED")
+        fails = os.path.join(run_dir, ".chain_fails")
+        mirror = os.path.join(wandb_dir, rx_wandb.SCALAR_FILE)
+        script_self = os.path.join(run_dir, "job.sbatch")
+        L += ["",
+              "# --- rx: resumable chain (self-resubmit until the DONE marker) ---",
+              "# Stop immediately if a prior link already settled this run's fate.",
+              'if [ -f %s ]; then echo "rx: DONE marker present -> chain complete"; exit 0; fi' % q(done),
+              'if [ -f %s ]; then echo "rx: FAILED marker present -> chain stopped"; exit 1; fi' % q(failed),
+              "# Queue the successor NOW (afterany) so the chain survives a wall-clock",
+              "# kill; it is cancelled below once the run finishes or the chain gives up.",
+              'RX_NEXT=$(sbatch --parsable --dependency=afterany:${SLURM_JOB_ID} %s | cut -d";" -f1)' % q(script_self),
+              'echo "rx: queued successor job ${RX_NEXT} (afterany:${SLURM_JOB_ID})"',
+              "# Progress = new rows in the scalar mirror -- tells a checkpointing link",
+              "# (budget exit, exit 0) apart from one that crashes on startup every time.",
+              'RX_PROG0=$([ -f %s ] && wc -l < %s || echo 0)' % (q(mirror), q(mirror)),
+              "",
+              "# --- rx: the fixed run command ---",
+              "RX_RC=0",
+              "{ %s ; } || RX_RC=$?" % meta["command"],
+              'RX_PROG1=$([ -f %s ] && wc -l < %s || echo 0)' % (q(mirror), q(mirror)),
+              "",
+              'if [ -f %s ]; then' % q(done),
+              '  echo "rx: DONE -> cancelling successor ${RX_NEXT}"; scancel "${RX_NEXT}" 2>/dev/null || true',
+              'elif [ "${RX_PROG1}" -gt "${RX_PROG0}" ]; then',
+              '  rm -f %s' % q(fails),
+              '  echo "rx: link logged progress (${RX_PROG0}->${RX_PROG1} rows) -> successor ${RX_NEXT} continues"',
+              "else",
+              '  RX_N=$(( $([ -f %s ] && cat %s || echo 0) + 1 ))' % (q(fails), q(fails)),
+              '  echo "${RX_N}" > %s' % q(fails),
+              '  if [ "${RX_N}" -ge 3 ]; then',
+              '    echo "rx: ${RX_N} consecutive links made no progress (rc=${RX_RC}) -> giving up" >&2',
+              '    touch %s; scancel "${RX_NEXT}" 2>/dev/null || true' % q(failed),
+              "  else",
+              '    echo "rx: no progress (rc=${RX_RC}, ${RX_N}/3) -> successor ${RX_NEXT} retries"',
+              "  fi",
+              "fi",
+              "exit ${RX_RC}",
+              ""]
+    else:
+        L += ["", "# --- rx: the fixed run command ---", meta["command"], ""]
     return "\n".join(L)
 
 
@@ -958,6 +1083,72 @@ def _finalize_slurm(root, meta, q):
     git("worktree", "remove", "--force", meta["workdir"], root=root, check=False)
 
 
+def _chain_live(run_id):
+    """Live (pending/running) jobs of a resumable run's chain, found by the shared
+    job name rx-<run_id> (every link, including a pending afterany successor, wears
+    it). Returns [(job_id, state), ...]; empty once the whole chain has left the
+    queue. This name-based view is what makes the chain a single rx run."""
+    if shutil.which("squeue") is None:
+        return []
+    r = subprocess.run(["squeue", "-h", "-n", "rx-%s" % run_id, "-o", "%i|%T"],
+                       capture_output=True, text=True)
+    out = []
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            f = line.split("|")
+            if len(f) >= 2 and f[0].strip():
+                out.append((f[0].split("_")[0].strip(), f[1].strip()))
+    return out
+
+
+def _reconcile_chain(root, m):
+    """Reconcile a resumable run. It is terminal only when NO link is live; until
+    then we just track the current link. At chain end the DONE marker decides the
+    verdict (done vs failed) -- and only then is the (shared) worktree torn down."""
+    run_id = m["run_id"]
+    rd = os.path.join(rx_dir(root), "runs", run_id)
+    live = _chain_live(run_id)
+    if live:
+        # Prefer a RUNNING link as the representative (squeue order isn't submission
+        # order, so live[-1] could be the PENDING successor and flap the status).
+        running = [(j, s) for j, s in live if _map_slurm_state(s) == "running"]
+        jid, state = (running or live)[-1]
+        status = _map_slurm_state(state)
+        changed = False
+        hist = m.setdefault("chain_jobs", [])
+        for j, _s in live:
+            if j not in hist:
+                hist.append(j); changed = True
+        if jid != m.get("job_id"):
+            m["job_id"] = jid; changed = True
+        if status == "running" and not m.get("started"):
+            m["started"] = now(); changed = True
+        if status in ("running", "pending") and (status != m.get("status") or m.get("slurm_state") != state):
+            m["status"] = status; m["slurm_state"] = state; changed = True
+        if changed:
+            save_json(os.path.join(rd, "meta.json"), m)
+        return
+    # No live link: maybe the chain ended. Require positive evidence (DONE marker,
+    # or the last job confirmed terminal in sacct) so an accounting/squeue lag
+    # right after submit can't be mistaken for a finished chain.
+    done = os.path.exists(m.get("done_marker") or os.path.join(rd, "DONE"))
+    seen = [j for j in (m.get("chain_jobs") or []) if j] or ([m["job_id"]] if m.get("job_id") else [])
+    last = seen[-1] if seen else None
+    q = _slurm_query([last]).get(last, {}) if last else {}
+    last_status = _map_slurm_state(q.get("state")) if q.get("state") else None
+    if not done and last_status not in TERMINAL:
+        return  # not yet confirmed ended -- wait for the next reconcile
+    if done:
+        q = {"state": "COMPLETED", "exit_code": q.get("exit_code") or "0:0", "reason": ""}
+    elif os.path.exists(os.path.join(rd, "FAILED")):
+        q = {"state": q.get("state") or "FAILED", "exit_code": q.get("exit_code"),
+             "reason": "chain gave up after repeated no-progress links"}
+    else:
+        q = {"state": q.get("state") or "FAILED", "exit_code": q.get("exit_code"),
+             "reason": "chain ended without a DONE marker (last job %s: %s)" % (last, q.get("state") or "?")}
+    _finalize_slurm(root, m, q)
+
+
 def _poll_until_done(root, run_id, interval):
     """Foreground SLURM run: poll the scheduler until terminal, then print the
     result. Interrupting this loop leaves the job running -- reconcile catches it."""
@@ -1003,10 +1194,15 @@ def _reconcile(root):
 
     inflight = [m for m in runs if m.get("launcher") == "slurm"
                 and m["status"] not in TERMINAL and m.get("job_id")]
-    if not inflight:
-        return
-    info = _slurm_query([m["job_id"] for m in inflight])
+    # Resumable runs are reconciled by chain (job-name), not by a single job id.
     for m in inflight:
+        if m.get("resumable"):
+            _reconcile_chain(root, m)
+    plain = [m for m in inflight if not m.get("resumable")]
+    if not plain:
+        return
+    info = _slurm_query([m["job_id"] for m in plain])
+    for m in plain:
         q = info.get(m["job_id"])
         if not q:
             continue  # scheduler doesn't know it yet (e.g. accounting lag)
@@ -1295,6 +1491,48 @@ def cmd_eval(args):
     cmd_artifacts(args)
 
 
+def cmd_cancel(args):
+    root = repo_root()
+    run = _latest_run(root, args.ref)
+    if not run:
+        die("no run for '%s'" % args.ref)
+    if run.get("launcher") != "slurm":
+        die("rx cancel applies to SLURM runs (this is a %s run)" % run.get("launcher", "local"))
+    if shutil.which("scancel") is None:
+        die("launcher=slurm but `scancel` is not on PATH.")
+    run_id = run["run_id"]
+    rd = os.path.join(rx_dir(root), "runs", run_id)
+    # Drop a FAILED marker so any link queued concurrently with the cancel
+    # self-exits (its early-exit check honors it) instead of restarting the chain.
+    if run.get("resumable"):
+        try:
+            open(os.path.join(rd, "FAILED"), "w").close()
+        except OSError:
+            pass
+    # Cancel by the shared job name: for a resumable chain a single-job scancel
+    # would just be picked up by the afterany successor, so the NAME is what stops
+    # every link. Retry until the queue is clear of this run -- a successor can be
+    # queued in the window between enumerating and cancelling.
+    for _ in range(5):
+        subprocess.run(["scancel", "--name", "rx-%s" % run_id], capture_output=True, text=True)
+        if not _chain_live(run_id):
+            break
+        time.sleep(1.0)
+    jobs = sorted({j for j in (run.get("chain_jobs") or []) if j} |
+                  ({run["job_id"]} if run.get("job_id") else set()))
+    if jobs:
+        subprocess.run(["scancel", *jobs], capture_output=True, text=True)
+    run["status"] = "cancelled"
+    run["slurm_state"] = "CANCELLED"
+    run["reason"] = "cancelled via rx cancel"
+    run["metrics"] = rx_wandb.summarize(os.path.join(rd, "wandb"))
+    run["ended"] = run.get("ended") or now()
+    save_json(os.path.join(rd, "meta.json"), run)
+    if run.get("workdir"):
+        git("worktree", "remove", "--force", run["workdir"], root=root, check=False)
+    print("cancelled %s (scancel --name rx-%s)" % (run_id, run_id))
+
+
 def cmd_metrics(args):
     root = repo_root()
     run = _latest_run(root, args.ref)
@@ -1410,6 +1648,9 @@ def main():
     s.add_argument("--cmd", help="the fixed run command for every node")
     s.add_argument("--uv", action="store_true",
                    help="build each run's env with `uv sync` from its committed pyproject/uv.lock")
+    s.add_argument("--resumable", action="store_true",
+                   help="(slurm) run each node as a self-resubmitting, budget-bounded job "
+                        "chain sharing ONE wandb run -- for training that outlives one time window")
     s.add_argument("--launcher", choices=["local", "slurm"], default="local",
                    help="where runs execute: local subprocess (default) or a SLURM job (`sbatch`)")
     s.add_argument("--wandb-project", help="wandb project for this study (default: repo name)")
@@ -1503,6 +1744,10 @@ def main():
     s.add_argument("--set", metavar="TEXT")
     s.add_argument("--stdin", action="store_true")
     s.set_defaults(fn=cmd_desc)
+
+    s = sub.add_parser("cancel", help="cancel a SLURM run (the whole chain, for resumable runs)")
+    s.add_argument("ref")
+    s.set_defaults(fn=cmd_cancel)
 
     s = sub.add_parser("query", help="run read-only SQL over experiments/runs/metrics")
     s.add_argument("sql")

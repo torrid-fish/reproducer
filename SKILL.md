@@ -169,6 +169,65 @@ git add slurm/job.sbatch && git commit -m "slurm: resources"   # COMMIT it
   → act): on SLURM, "slots" are jobs you queue, and the scheduler — not `rx` —
   decides when they run, so you can queue more than there are free GPUs.
 
+#### Multi-GPU (FSDP / DDP) — it's just a bigger resource block
+Distributed training is **not** a special launcher; it's the ordinary contract
+with more GPUs and a distributed entrypoint. Do **not** drop to raw `sbatch` for
+it — that breaks tracking (metrics/eval never land on the node). Instead:
+1. Bump the committed resource block: `#SBATCH --gres=gpu:8` (a real branch diff,
+   cardinal rule 2).
+2. Set the **fixed run command** to a distributed launcher — still one command,
+   identical on every node: `rx cmd --set "torchrun --nproc_per_node=8 train.py"`
+   or `"accelerate launch --num_processes 8 ... train.py"`.
+3. Log normally. `rx_wandb` logs from **global rank 0 only** by default, so
+   calling `rx_wandb.init/log/finish` unconditionally on every rank is correct —
+   the local mirror and `n` never get N-fold duplicated. Guard your own
+   once-per-run side effects (writing `EVAL.md`, saving the final checkpoint) with
+   `if rx_wandb.is_main_process():`. (Opt every rank back in with
+   `RX_WANDB_ALL_RANKS=1` only if you really want per-rank logs.)
+
+Single-node multi-GPU works as-is (the launcher runs on the allocation's node and
+all its GPUs are visible). For **multi-node**, wrap the command in `srun` yourself
+and have `torchrun` read SLURM's rendezvous env.
+
+#### Resumable runs — training that outlives one time window
+When a full run needs **more wall-clock than one partition window** (e.g. a 5 h
+cap but ~13 h of training), `rx init --launcher slurm --resumable` makes each node
+a **self-resubmitting job chain that is still ONE rx node and ONE wandb run**:
+
+- each link trains for a budget, checkpoints, and the scheduler starts the next
+  link (`--dependency=afterany`) — rx injects all that scaffolding; you never
+  hand-write a chain script;
+- all links **share one `WANDB_RUN_ID`** (`WANDB_RESUME=allow`), so metrics and
+  the final `eval/*` land on a single run, and the worktree (your checkpoint dir)
+  **persists across links**;
+- the chain stops when the run is **logically done**, which only your code knows.
+
+The run command's contract under `--resumable` (read both via `rx_wandb`):
+```python
+budget = rx_wandb.run_budget_sec()   # seconds before this link is killed; None if not resumable
+# ... train, checkpointing periodically; save + exit cleanly before `budget` elapses ...
+if training_is_truly_complete:       # reached total steps/epochs — NOT a budget exit
+    rx_wandb.mark_done()             # writes $RX_DONE_MARKER; the chain stops resubmitting
+rx_wandb.finish()                    # or finish(done=True) as sugar for mark_done()+finish()
+```
+A crash leaves no marker, so the chain **safely continues** (resumes from the last
+checkpoint). The per-link budget = the committed `#SBATCH --time` minus a margin.
+Fold eval into the same command so it scores on the final link and logs to the
+same run: `"<train…> ; [ -f \"$RX_DONE_MARKER\" ] && python eval.py"`. Stop a
+chain (every link, including the queued successor) with **`rx cancel <ref>`** — a
+plain `scancel` of one link would just be picked up by its `afterany` successor.
+
+Two things to know about the safety net:
+- rx caps a **crash-loop**: it tells a real (checkpointing) link from one that
+  crashes on startup by whether the link **logged new scalars** — so `rx_wandb.log`
+  at least once per link (you already log per step). After **3 consecutive links
+  with no logged progress** the chain gives up (`failed`) instead of resubmitting
+  forever.
+- Resumability covers **running** links. If the *first* link dies during startup
+  (preflight / `uv sync` / preemption before it queues its successor), the chain
+  ends rather than retrying — that startup failure is usually a real config/env
+  bug to fix, not something to loop on.
+
 ### 2. Carve out a minimal reproduction (on a child, never the baseline)
 A faithful full repro is the control; a *minimal* one is what you iterate on.
 Branch a child and **shrink to the smallest config that still shows the paper's
@@ -257,12 +316,13 @@ rx query "select branch, last from metrics where tag='loss' order by last"
 ## Command reference
 | Command | What it does |
 |---|---|
-| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--wandb-project <p>] [--wandb-entity <e>] [--wandb-mode online\|offline\|disabled] [--metric <key>] [--baseline <b>]` | Create `.rx/`, record the fixed run command + wandb settings, and vendor `rx_wandb.py` into the repo root (commit it). `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`; `--metric` sets the study-wide headline metric shown per node (see `rx metric`). Git-ignores `.rx/`, `artifacts/`, `.venv/`, `wandb/`. |
+| `rx init [--cmd "<c>"] [--uv] [--launcher local\|slurm] [--resumable] [--wandb-project <p>] [--wandb-entity <e>] [--wandb-mode online\|offline\|disabled] [--metric <key>] [--baseline <b>]` | Create `.rx/`, record the fixed run command + wandb settings, and vendor `rx_wandb.py` into the repo root (commit it). `--uv` builds each run's env from its committed lockfile; `--launcher slurm` runs each node as a SLURM job and scaffolds `slurm/job.sbatch`; `--resumable` (slurm only) makes each node a self-resubmitting, budget-bounded job chain sharing ONE wandb run — for training that outlives one time window (see Launchers → Resumable runs); `--metric` sets the study-wide headline metric shown per node (see `rx metric`). Git-ignores `.rx/`, `artifacts/`, `.venv/`, `wandb/`. |
 | `rx paper <arxiv-id\|url> [--force]` | Download the paper's arXiv LaTeX **source** into git-ignored `paper/<arxiv-id>/source/` (+ `manifest.json`). Read settings/hyperparameters from there, never from memory; combine with your search skill to locate the id / for non-arXiv papers (drop those into `paper/<name>/`). |
 | `rx cmd [--set "<c>"]` | View or set the run command. |
 | `rx new "<title>" [--parent <slug\|branch>] [--desc "<change>"] [--metric <key>]` | Create child branch `exp/<slug>` off a parent. `--metric` sets the headline metric this node (and its descendants) display in the tree, overriding the inherited/study default. |
 | `rx run [<slug\|branch>] [--detach] [--force]` | Checkout + run the committed command locally; capture log, artifacts, wandb metrics (mirrored locally). |
 | `rx wait [<branch>] [--timeout <s>]` | Block on one branch's run, or (no arg) the next completion in the project. |
+| `rx cancel <ref>` | Cancel a SLURM run. For a `--resumable` chain it stops **every** link (by the shared `rx-<run_id>` job name) including the queued `afterany` successor, then records `cancelled` and tears down the worktree. |
 | `rx tree [<ref>] [--focus [<ref>]] [--depth N]` / `rx runs` | Print the experiment tree / the run table. Bare `rx tree` prints the **whole** tree (how you spot the flat-fan failure mode). `<ref>` prints just the subtree rooted at that node; `--focus [<ref>]` shows the ancestor spine + that node's subtree + its round's siblings (default `<ref>` = the current branch) — the everyday "where am I / where next" view once the tree grows large; `--depth N` caps rendered descendant depth. |
 | `rx status <ref>` | Branch, parent, latest run + commit, and a local `git diff` recipe. |
 | `rx logs <ref> [--head] [--bytes N]` | Read a run's terminal log. |
